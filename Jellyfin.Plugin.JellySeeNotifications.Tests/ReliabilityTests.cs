@@ -1149,7 +1149,7 @@ public sealed partial class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public async Task FailedRemovalChecksCountRoutesAndRetireIndividually()
+    [Fact] public async Task FailedRemovalChecksCountTitlesAndRetireIndividually()
     {
         using var temp = new TempDirectory(); using var journal = new Journal(temp.Path);
         var clock = new Clock(); var fake = new CompatFake { Failure = "folders" };
@@ -1165,7 +1165,7 @@ public sealed partial class ReliabilityTests
 
         await Fail(1, 8);
         await Fail(2, 8);
-        Assert.Null(engine.EvaluationFailure);
+        Assert.Equal(0L, engine.EvaluationFailure);
         await Fail(3, 9);
         Assert.Equal(0L, engine.EvaluationFailure);
         engine.Drop(Id(1));

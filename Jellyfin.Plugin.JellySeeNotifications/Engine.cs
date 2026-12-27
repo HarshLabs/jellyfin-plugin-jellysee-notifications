@@ -94,7 +94,7 @@ public sealed class Engine
         }
         catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException) && LookupFailed(ex))
         {
-            string target = notice.Op == "add" ? notice.Id! : "folders:" + (bulkFolder ?? string.Join(':', notice.Folders));
+            string target = notice.Op == "add" ? notice.Id! : notice.Op == "rm" ? notice.EventId : "folders:" + (bulkFolder ?? string.Join(':', notice.Folders));
             if (CurrentSetup == null || CurrentSetup == notice.SetupHash) failures.Failed(notice.EventId, target, source.EvaluationStamp ?? clock.GetTimestamp());
             throw;
         }
@@ -182,10 +182,14 @@ public sealed class Engine
         journal.Commit(new Change { Kind = "coverage", Coverage = proof }); return true;
     }
     public int Life(string id) => Math.Max(State.Lifecycles.GetValueOrDefault(id), State.Index.TryGetValue(id, out var title) ? title.Life : 0);
+    // Keep the v6 bulk replay predicate unchanged. A pending removal can
+    // still be cancelled after that window if a scan held it longer.
+    private static bool Restoring(Notice removal, ILookup<(string? Id, string Setup), Notice> pending) =>
+        removal.Stage == "pendingRemove" && pending[(removal.Id, removal.SetupHash)].Any(a => a.QueuedAt >= removal.QueuedAt);
     internal Notice? HeldRemoval(string id, string setup)
     {
         var pending = Rules.PendingReadds(State.Notices.Values, State.Index);
-        return State.Notices.Values.FirstOrDefault(n => n.Op == "rm" && n.Id == id && n.SetupHash == setup && Rules.AwaitingReadd(n, pending));
+        return State.Notices.Values.FirstOrDefault(n => n.Op == "rm" && n.Id == id && n.SetupHash == setup && Restoring(n, pending));
     }
     // False requests reconciliation after receipt authority was reduced. Work is already durable.
     public bool QueueAdd(string id, string type, string eventId, long now, string setup, string origin = "live", bool folded = false, string[]? receiptCoverage = null)
@@ -261,9 +265,11 @@ public sealed class Engine
         if (removal is not null && State.Notices.Values.Count(n => n.Stage != "outbox") >= State.Capacity)
             Drop(Oldest(false).EventId);
         List<Change> changes = [new() { Kind = "remove", Tombstone = tomb }];
+        if (State.Additions.TryGetValue(id, out var departed) && departed.ProviderDigest != null)
+            changes.Add(new() { Kind = "addition", Addition = departed with { ProviderDigest = null } });
         if (removal is not null) changes.Add(new() { Kind = "notice", Notice = removal });
         var pendingReadds = Rules.PendingReadds(State.Notices.Values, State.Index);
-        foreach (var prior in State.Notices.Values.Where(n => n.Id == id && n.Op == "rm" && n.SetupHash == setup && Rules.AwaitingReadd(n, pendingReadds)).ToArray())
+        foreach (var prior in State.Notices.Values.Where(n => n.Id == id && n.Op == "rm" && n.SetupHash == setup && Restoring(n, pendingReadds)).ToArray())
         { CancelNotice(prior.EventId); changes.Add(new() { Kind = "retire", Key = prior.EventId }); }
         foreach (var pending in State.Notices.Values.Where(n => n.Id == id && n.Op == "add" && n.Life < life).ToArray())
         { CancelNotice(pending.EventId); changes.Add(new() { Kind = "retire", Key = pending.EventId }); }
@@ -337,7 +343,7 @@ public sealed class Engine
                 if ((!quiet || n.Folded) && !Rules.Audible(n, now))
                 { RecoverAddition(n, now); n = State.Notices[n.EventId]; }
                 // A proven same-file re-add needs no new-title metadata delay. Index it and
-                // cancel the held removal before the ten-minute removal timer can expire.
+                // cancel the removal while it is still held.
                 bool sameFile = State.Tombstones.TryGetValue(n.Id!, out var dead) && n.QueuedAt - dead.At < 86400 &&
                     (n.Quiet || dead.UnannouncedAdd?.EventId == n.EventId) || n.Quiet && State.Index.ContainsKey(n.Id!);
                 if (!item.Ready && !n.Folded && !sameFile && now - n.FirstSeenAt < 900) continue;
@@ -345,7 +351,7 @@ public sealed class Engine
                 // Keep removal metadata until the replacement is actually indexed: a second remove
                 // while metadata is pending must still have a removal to deliver.
                 if (State.Index.ContainsKey(n.Id!))
-                    foreach (var held in State.Notices.Values.Where(r => r.Op == "rm" && r.Stage == "pendingRemove" && r.Id == n.Id && r.SetupHash == n.SetupHash && n.QueuedAt >= r.QueuedAt && n.QueuedAt - r.QueuedAt < Rules.MoveWindow).ToArray())
+                    foreach (var held in State.Notices.Values.Where(r => r.Op == "rm" && r.Stage == "pendingRemove" && r.Id == n.Id && r.SetupHash == n.SetupHash && n.QueuedAt >= r.QueuedAt).ToArray())
                     {
                         var departed = held.Folders.Except(description.Folders).ToArray();
                         if (departed.Length == 0) Retire(held.EventId);
@@ -374,7 +380,7 @@ public sealed class Engine
     {
         // Durable pending adds hold only their own removal while metadata resolves.
         var readdHolds = Rules.PendingReadds(State.Notices.Values, State.Index);
-        bool AwaitingReadd(Notice removal) => Rules.AwaitingReadd(removal, readdHolds);
+        bool AwaitingReadd(Notice removal) => Restoring(removal, readdHolds);
         var pending = State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n)).OrderBy(n => n.QueuedAt).ToArray();
         if (pending.Length == 0) return;
         var active = State.Notices.Values.Where(n => n.Op == "add").ToLookup(n => (n.Id, n.SetupHash));
@@ -401,7 +407,9 @@ public sealed class Engine
             else if (!n.Quiet && !Rules.Audible(n, now)) Put(n with { Quiet = true });
         }
         bool scanning = source.ScanRunning;
-        bool Held(Notice n) => now - n.QueuedAt < (scanning ? 1800 : Rules.MoveWindow);
+        // The oldest member may precede the newest by ten minutes.
+        // Reserve another five minutes for access checks and delivery.
+        bool Held(Notice n) => now - n.QueuedAt < (scanning ? 900 : Rules.MoveWindow);
         HashSet<(string?, string, int)> reserved = [];
         // Keep a whole ten-minute window until every member can be upgrade-checked. This avoids
         // splitting a burst at the exact ten-minute boundary and missing the >200 threshold.
@@ -422,6 +430,11 @@ public sealed class Engine
                 i = end - 1;
                 foreach (var member in window) reserved.Add((member.Id, member.SetupHash, member.Life));
                 if (Held(window[^1])) continue;
+                // Older readers exclude only restorations within ten minutes.
+                // Do not commit an ambiguous bulk until a later read resolves.
+                if (State.Notices.Values.Any(n => AwaitingReadd(n) && !Rules.AwaitingReadd(n, readdHolds) &&
+                    n.SetupHash == route.Setup && n.Origin == route.Origin && n.Quiet == route.Quiet && n.Folders.Contains(folder) &&
+                    n.QueuedAt >= start && n.QueuedAt <= start + Rules.MoveWindow)) continue;
                 try
                 {
                     var audience = Evaluate(window[0], failedAudiences, () => source.Audience(null, [folder], now), folder);
@@ -442,20 +455,23 @@ public sealed class Engine
                 catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
             }
         }
-        foreach (var n in State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n) && !Held(n)).ToArray())
+        var singles = State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n) && !Held(n) &&
+            !reserved.Contains((n.Id, n.SetupHash, n.Life))).ToArray();
+        Dictionary<string, Exception> failedRoutes = new(StringComparer.Ordinal);
+        foreach (var n in singles)
         {
             if (!BudgetAvailable()) { WorkPending = true; break; }
-            if (reserved.Contains((n.Id, n.SetupHash, n.Life))) continue;
+            string route = string.Join(':', n.Folders);
             try
             {
-                var audience = Evaluate(n, failedAudiences, () => source.Audience(null, n.Folders, now));
+                var audience = Evaluate(n, failedAudiences, () => failedRoutes.TryGetValue(route, out var failure) ? throw failure : source.Audience(null, n.Folders, now));
                 if (audience.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false); continue; }
                 Put(n with { Stage = "outbox", ReadyAt = now, Audience = audience, At = source.AudienceEvaluatedAt(null, n.Folders, now) });
             }
             catch (LibraryPendingException) { WorkPending = true; }
             catch (LibraryCallException) { error("requiredCallTimeout"); }
             catch (TooManyUsersException) { error("tooManyUsers"); return; }
-            catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
+            catch (Exception ex) when (LookupFailed(ex)) { failedRoutes[route] = ex; error("itemEvaluationFailed"); }
         }
     }
     private Notice Oldest(bool outbox) => State.Notices.Values.Where(n => (n.Stage == "outbox") == outbox)

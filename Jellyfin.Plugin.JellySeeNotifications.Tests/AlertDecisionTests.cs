@@ -77,7 +77,7 @@ public sealed partial class ReliabilityTests
     }
 
     [Theory] [InlineData(true)] [InlineData(false)]
-    public async Task RemovalWaitsForRefreshOrThirtyMinutes(bool finishes)
+    public async Task RemovalWaitsForRefreshOrFifteenMinutes(bool finishes)
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
         bool running = true;
@@ -88,7 +88,7 @@ public sealed partial class ReliabilityTests
         e.AdvanceRemovals(1601, Assert.Fail);
         Assert.Equal("pendingRemove", j.State.Notices[Id(101)].Stage);
         running = !finishes;
-        e.AdvanceRemovals(finishes ? 1700 : 2800, Assert.Fail);
+        e.AdvanceRemovals(finishes ? 1700 : 1900, Assert.Fail);
         Assert.Equal("outbox", j.State.Notices[Id(101)].Stage);
     }
 
