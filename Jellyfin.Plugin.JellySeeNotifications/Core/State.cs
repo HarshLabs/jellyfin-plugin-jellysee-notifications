@@ -41,6 +41,19 @@ public sealed class State
     public Dictionary<string, int> Lifecycles { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, Notice> Notices { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, Title> Index { get; } = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Type, string Digest), int> providerCounts = new();
+    internal bool HasOtherEdition(Title title) => title.ProviderDigest is { } digest &&
+        providerCounts.GetValueOrDefault((title.Type, digest)) >
+        (Index.TryGetValue(title.Id, out var current) && current.Type == title.Type && current.ProviderDigest == digest ? 1 : 0);
+
+    private void CountProvider(Title? title, int delta)
+    {
+        if (title?.ProviderDigest is not { } digest) return;
+        var key = (title.Type, digest);
+        int count = providerCounts.GetValueOrDefault(key) + delta;
+        if (count == 0) providerCounts.Remove(key);
+        else providerCounts[key] = count;
+    }
     public Dictionary<string, Tombstone> Tombstones { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, Addition> Additions { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, Library> Libraries { get; } = new(StringComparer.Ordinal);
@@ -90,6 +103,11 @@ public sealed class State
         try { foreach (var c in changes) { ApplyCore(c); ValidateInvariants(); } ValidateInvariants(); }
         catch { Restore(Coverages, proofs); RestoreRecovery(); RestoreNotices(); Restore(Index, ts); Restore(Tombstones, ds); Restore(Additions, adds); Restore(Libraries, libs); Health = health; RestoreLives(); throw; }
         if (dryRun) { Restore(Coverages, proofs); RestoreRecovery(); RestoreNotices(); Restore(Index, ts); Restore(Tombstones, ds); Restore(Additions, adds); Restore(Libraries, libs); Health = health; RestoreLives(); }
+        else foreach (var (id, oldTitle) in ts)
+        {
+            CountProvider(oldTitle, -1);
+            CountProvider(Index.GetValueOrDefault(id), 1);
+        }
     }
     private static void ValidateChangeShape(Change c)
     {
@@ -282,7 +300,7 @@ public static class Rules
     public static bool Stale(long at, long now) => at < now - 1200 || at > now + 120;
     public static bool Expired(Notice n, long now) => now - n.QueuedAt >= 86400;
     public static bool AudienceExpired(Notice n, long now) => now - n.QueuedAt >= 1800;
-    public static bool Upgrade(Notice removal, Addition add) => removal.Type == add.Type &&
+    public static bool Upgrade(Notice removal, Addition add) => removal.Id != add.Id && removal.Type == add.Type &&
         !string.IsNullOrEmpty(removal.ProviderDigest) && removal.ProviderDigest == add.ProviderDigest &&
         Math.Abs(removal.FirstSeenAt - add.At) <= MoveWindow && removal.SetupHash == add.SetupHash;
     public static bool Bulk(IEnumerable<Notice> removals, string folder) => removals.Count(n => n.Op == "rm" && n.Folders.Contains(folder)) > 200;

@@ -264,12 +264,37 @@ public sealed class Engine
         // Tombstone, occurrence and retirement of the old pending addition are one durable transition.
         journal.Commit(changes.ToArray());
     }
+    // Consume the two matching fingerprints in the same transaction as the quiet decisions.
+    // The indexed title keeps its digest for a later, independent deletion.
+    private Notice Pair(Notice removal, Notice n, Addition fingerprint)
+    {
+        n = n with { Quiet = true, Folded = false, ProviderDigest = fingerprint.ProviderDigest, Folders = fingerprint.Folders };
+        List<Change> quietChanges = [new() { Kind = "notice", Notice = removal with { Quiet = true, ProviderDigest = null } }, new() { Kind = "notice", Notice = n }];
+        // Metadata may acquire its digest after discovery. Retract this occurrence's provisional
+        // recovery candidate when it becomes a proven move, before any summary is emitted.
+        if (n.OutageId is not null && State.Recoveries.TryGetValue(n.SetupHash, out var recovery) && recovery.Id == n.OutageId && !recovery.Emitted &&
+            State.RecoveryItems.TryGetValue(n.OutageId + ":" + n.Id, out var candidate) && candidate.EventId == n.EventId)
+        {
+            quietChanges.Add(new() { Kind = "unrecoveryItem", Key = candidate.Key });
+            quietChanges.Add(new() { Kind = "recovery", Recovery = recovery with { HasAddition = State.RecoveryItems.Values.Any(r => r.OutageId == recovery.Id && r.Key != candidate.Key) } });
+        }
+        if (State.Additions.TryGetValue(fingerprint.Id, out var history) && history.At == fingerprint.At && history.SetupHash == fingerprint.SetupHash)
+            quietChanges.Add(new() { Kind = "addition", Addition = history with { ProviderDigest = null } });
+        journal.Commit(quietChanges.ToArray());
+        return n;
+    }
+
+    private int nextAdd;
     public void AdvanceAdds(long now, Action<string> error, string? onlyId = null)
     {
-        foreach (var pending in State.Notices.Values.Where(n => n.Stage == "pendingAdd" && (onlyId == null || n.Id == onlyId)).ToArray())
+        var adds = State.Notices.Values.Where(n => n.Stage == "pendingAdd" && (onlyId == null || n.Id == onlyId))
+            .OrderBy(n => n.EnqueuedSeq).ThenBy(n => n.EventId, StringComparer.Ordinal).ToArray();
+        for (int i = 0; i < adds.Length; i++)
         {
-            var n = ClockSafe(pending);
             if (!BudgetAvailable()) { WorkPending = true; break; }
+            int position = onlyId == null ? nextAdd % adds.Length : i;
+            if (onlyId == null) nextAdd = (position + 1) % adds.Length;
+            var n = ClockSafe(adds[position]);
             bool wasWaiting = waitingAdds.Remove(n.EventId);
             try
             {
@@ -282,30 +307,21 @@ public sealed class Engine
                 if (!State.Additions.ContainsKey(n.Id!) && State.Additions.Count >= State.Capacity)
                     journal.Commit(new Change() { Kind = "unaddition", Key = State.Additions.Values.MinBy(a => a.At)!.Id });
                 // Discovery time is the occurrence time, even when metadata took minutes.
-                var fingerprint = new Addition(n.Id!, description.Type, description.Folders, description.ProviderDigest, n.FirstSeenAt, n.SetupHash);
+                var fingerprint = new Addition(n.Id!, description.Type, description.Folders, n.Quiet && !n.Folded ? null : description.ProviderDigest, n.FirstSeenAt, n.SetupHash);
                 if (!State.Additions.TryGetValue(n.Id!, out var previous) || previous.At != fingerprint.At || previous.SetupHash != fingerprint.SetupHash ||
                     previous.Type != fingerprint.Type || previous.ProviderDigest != fingerprint.ProviderDigest || !previous.Folders.SequenceEqual(fingerprint.Folders))
                     journal.Commit(new Change() { Kind = "addition", Addition = fingerprint });
-                var removal = State.Notices.Values.FirstOrDefault(r => r.Op == "rm" && r.Id != n.Id && Rules.Upgrade(r, fingerprint));
+                var removal = fingerprint.ProviderDigest == null ? null : State.Notices.Values
+                    .Where(r => r.Op == "rm" && Rules.Upgrade(r, fingerprint)).MinBy(r => r.EnqueuedSeq);
                 bool quiet = n.Quiet || removal is not null;
                 if (removal is not null)
                 {
-                    n = n with { Quiet = true, Folded = false, ProviderDigest = description.ProviderDigest, Folders = description.Folders };
-                    List<Change> quietChanges = [new() { Kind = "notice", Notice = removal with { Quiet = true } }, new() { Kind = "notice", Notice = n }];
-                    // Metadata may acquire its digest after discovery. Retract this occurrence's provisional
-                    // recovery candidate when it becomes a proven move, before any summary is emitted.
-                    if (n.OutageId is not null && State.Recoveries.TryGetValue(n.SetupHash, out var recovery) && recovery.Id == n.OutageId && !recovery.Emitted &&
-                        State.RecoveryItems.TryGetValue(n.OutageId + ":" + n.Id, out var candidate) && candidate.EventId == n.EventId)
-                    {
-                        quietChanges.Add(new() { Kind = "unrecoveryItem", Key = candidate.Key });
-                        quietChanges.Add(new() { Kind = "recovery", Recovery = recovery with { HasAddition = State.RecoveryItems.Values.Any(r => r.OutageId == recovery.Id && r.Key != candidate.Key) } });
-                    }
-                    journal.Commit(quietChanges.ToArray());
+                    n = Pair(removal, n, fingerprint);
                 }
-                bool duplicate = description.ProviderDigest is not null && State.Index.Values.Any(t => t.Id != n.Id && t.Type == description.Type && t.ProviderDigest == description.ProviderDigest);
+                bool duplicate = State.HasOtherEdition(description);
                 if (!n.Folded && !quiet && duplicate && n.HoldUntil == 0)
                 { Put(n with { HoldUntil = n.FirstSeenAt + 1800, HoldForScan = source.ScanRunning }); waitingAdds.Add(n.EventId); continue; }
-                if (!n.Folded && !quiet && duplicate && (n.HoldForScan ? source.ScanRunning && now < n.HoldUntil : now < n.FirstSeenAt + Rules.MoveWindow))
+                if (!n.Folded && !quiet && n.HoldUntil != 0 && (n.HoldForScan ? source.ScanRunning && now < n.HoldUntil : now < n.FirstSeenAt + Rules.MoveWindow))
                 { waitingAdds.Add(n.EventId); continue; }
                 // Coverage can reduce receipt authority only after a possible move resolves.
                 // Preserve origin/time; fold an uncovered live original into ordinary recovery.
@@ -354,15 +370,28 @@ public sealed class Engine
         var readdHolds = Rules.PendingReadds(State.Notices.Values, State.Index);
         bool AwaitingReadd(Notice removal) => Rules.AwaitingReadd(removal, readdHolds);
         var pending = State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n)).OrderBy(n => n.QueuedAt).ToArray();
-        // Pending fingerprints also survive history eviction while readiness is
-        // delayed; they have their own bounded queue and persisted occurrence time.
-        var replacements = State.Additions.Values.Concat(State.Notices.Values.Where(n => n.Stage == "pendingAdd")
-            .Select(n => new Addition(n.Id!, n.Type!, n.Folders, n.ProviderDigest, n.FirstSeenAt, n.SetupHash))).ToArray();
+        var active = State.Notices.Values.Where(n => n.Op == "add").ToLookup(n => (n.Id, n.SetupHash));
+        var replacements = State.Additions.Values.Where(a => !active.Contains((a.Id, a.SetupHash)))
+            .Concat(active.SelectMany(g => g.Where(n => !n.Quiet || n.Folded)
+                .Select(n => new Addition(n.Id!, n.Type!, n.Folders, n.ProviderDigest, n.FirstSeenAt, n.SetupHash))))
+            .Where(a => a.ProviderDigest != null).OrderBy(a => a.At).ThenBy(a => a.Id, StringComparer.Ordinal)
+            .ToLookup(a => (a.SetupHash, a.Type, a.ProviderDigest));
+        HashSet<string> consumed = [];
         foreach (var original in pending)
         {
             if (!BudgetAvailable()) { WorkPending = true; return; }
             var n = ClockSafe(original);
-            if (!n.Quiet && (!Rules.Audible(n, now) || replacements.Any(a => Rules.Upgrade(n, a)))) Put(n with { Quiet = true });
+            var match = replacements[(n.SetupHash, n.Type!, n.ProviderDigest)]
+                .FirstOrDefault(a => !consumed.Contains(a.Id) && Rules.Upgrade(n, a));
+            if (match != null)
+            {
+                consumed.Add(match.Id);
+                var add = active[(match.Id, match.SetupHash)].FirstOrDefault(a => !a.Quiet || a.Folded);
+                if (add != null) Pair(n, add, match);
+                else journal.Commit(new Change { Kind = "notice", Notice = n with { Quiet = true, ProviderDigest = null } },
+                    new() { Kind = "addition", Addition = match with { ProviderDigest = null } });
+            }
+            else if (!n.Quiet && !Rules.Audible(n, now)) Put(n with { Quiet = true });
         }
         // Keep a whole ten-minute window until every member can be upgrade-checked. This avoids
         // splitting a burst at the exact ten-minute boundary and missing the >200 threshold.

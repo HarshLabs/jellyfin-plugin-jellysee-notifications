@@ -6,6 +6,80 @@ namespace Jellyfin.Plugin.JellySeeNotifications.Tests;
 
 public sealed partial class ReliabilityTests
 {
+    private static Title MovieTitle(int i) => new(Id(i), "Movie", [Id(8)], UserHash, 0, 0);
+
+    [Fact] public async Task FinalDeletionCannotMatchItsOwnAcknowledgedAddition()
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake { Digest = UserHash }; fake.Add(1);
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        e.QueueAdd(Id(1), "Movie", Id(101), 1000, Setup);
+        await Until(() => { e.AdvanceAdds(1001, Assert.Fail); return j.State.Notices[Id(101)].Stage == "outbox"; });
+        e.Acknowledge([Id(101)], 1002);
+        e.Remove(Id(1), Id(102), 1100, Setup);
+        await Until(() => { e.AdvanceRemovals(1700, Assert.Fail); return j.State.Notices[Id(102)].Stage == "outbox"; });
+        Assert.False(j.State.Notices[Id(102)].Quiet);
+    }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task MoveConsumesBothFingerprintsOnce(bool extraRemoval)
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake { Digest = UserHash, ReadyValue = false }; fake.Add(2); fake.Add(3);
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        e.Index(MovieTitle(1)); e.Remove(Id(1), Id(101), 1000, Setup);
+        e.QueueAdd(Id(2), "Movie", Id(102), 1001, Setup);
+        await Until(() => { e.AdvanceAdds(1002, Assert.Fail); return j.State.Notices[Id(102)].Quiet; });
+        if (extraRemoval)
+        {
+            e.Index(MovieTitle(3)); e.Remove(Id(3), Id(103), 1003, Setup);
+            e.AdvanceRemovals(1004, Assert.Fail);
+        }
+        else
+        {
+            e.QueueAdd(Id(3), "Movie", Id(103), 1003, Setup);
+            await Until(() => { e.AdvanceAdds(1004, Assert.Fail); return j.State.Additions.ContainsKey(Id(3)); });
+        }
+        Assert.False(j.State.Notices[Id(103)].Quiet);
+    }
+
+    [Fact] public async Task WaitingMoveDoesNotRewritePair()
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake { Digest = UserHash, ReadyValue = false }; fake.Add(2);
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        e.Index(MovieTitle(1)); e.Remove(Id(1), Id(101), 1000, Setup);
+        e.QueueAdd(Id(2), "Movie", Id(102), 1001, Setup);
+        await Until(() => { e.AdvanceAdds(1002, Assert.Fail); return j.State.Notices[Id(102)].Quiet; });
+        long seq = j.State.Seq;
+        e.AdvanceAdds(1012, Assert.Fail);
+        Assert.Equal(seq, j.State.Seq);
+    }
+
+    [Fact] public async Task ReadyTailGetsTimeAcrossShortReadinessSlices()
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake { ReadyValue = false };
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        for (int i = 1; i <= 10; i++)
+        {
+            fake.Add(i); e.QueueAdd(Id(i), "Movie", Id(100 + i), 1000, Setup);
+            if (i == 10) fake.ReadyValue = true;
+            await Poll(() => lanes.Read(Id(i), 1000, 1001));
+        }
+        for (int slice = 0; slice < 12; slice++)
+        {
+            int remaining = 2; e.BudgetAvailable = () => remaining-- > 0;
+            e.AdvanceAdds(1001 + slice, Assert.Fail);
+            await Task.Delay(5);
+        }
+        Assert.Equal("outbox", j.State.Notices[Id(110)].Stage);
+    }
+
     [Fact] public async Task UniqueRenameDuringRemovalHoldUsesNewRoute()
     {
         using var temp = new TempDirectory(); var clock = new Clock();
