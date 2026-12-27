@@ -238,8 +238,6 @@ public sealed class State
                 RequireId(pair[0]); RequireId(pair[1]);
                 foreach (var title in Index.Values.Where(t => t.Folders.Contains(pair[0])).ToArray())
                     Index[title.Id] = title with { Folders = title.Folders.Select(f => f == pair[0] ? pair[1] : f).Distinct().Order().ToArray() };
-                foreach (var work in Notices.Values.Where(n => n.Op is "rm" or "rmbulk" && n.Folders.Contains(pair[0])).ToArray())
-                    Notices[work.EventId] = work with { Folders = work.Folders.Select(f => f == pair[0] ? pair[1] : f).Distinct().Order().ToArray() };
                 break;
             case "unroute":
                 string folder = RequireId(c.Key);

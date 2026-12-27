@@ -1185,7 +1185,20 @@ public sealed class NotificationService : BackgroundService
             {
                 List<Change> changes = [];
                 if (old is not null && old.DirectoryKey != current.DirectoryKey) changes.Add(new() { Kind = "unlibrary", Key = old.DirectoryKey });
-                if (old is not null && old.Id != current.Id) changes.Add(new() { Kind = "reroute", Key = old.Id + ":" + current.Id });
+                if (old is not null && old.Id != current.Id)
+                {
+                    // v6 reroute only changes the index. Persist removal routes
+                    // explicitly before advancing the library, so replay and a
+                    // retry after interruption agree on later bulk membership.
+                    var work = journal.State.Notices.Values.Where(n => n.Op is "rm" or "rmbulk" && n.Folders.Contains(old.Id)).ToArray();
+                    foreach (var chunk in work.Chunk(100))
+                        journal.Commit(chunk.Select(n => new Change { Kind = "notice", Notice = n with
+                        {
+                            Folders = n.Folders.Select(f => f == old.Id ? current.Id : f).Distinct().Order().ToArray(),
+                            Audience = [], At = 0
+                        } }).ToArray());
+                    changes.Add(new() { Kind = "reroute", Key = old.Id + ":" + current.Id });
+                }
                 changes.Add(new() { Kind = "library", Library = current }); journal.Commit(changes.ToArray()); changed = true;
             }
         }

@@ -46,7 +46,8 @@ public sealed class Journal : IDisposable
                 if (versioned) { RefuseNewerSchema(original); directory = Path.Combine(directory, "v" + SchemaVersion); }
                 files = new StateDirectory(directory, pluginDataPath ?? Path.GetDirectoryName(Path.GetFullPath(directory))!, io.Token);
                 bool missingMarker = versioned && files.Length("migration.complete") == 0;
-                if (missingMarker && files.Length("snapshot.bin") == 0 && files.Length("journal.ndjson") == 0)
+                if (missingMarker && files.Length("journal.ndjson") == 0 &&
+                    (files.Length("snapshot.bin") == 0 || InterruptedCopy(original, pluginDataPath)))
                 {
                     // Read the legacy pair in place. Nothing appears in v6 until
                     // the complete imported snapshot can be published atomically.
@@ -73,6 +74,28 @@ public sealed class Journal : IDisposable
             // A new worker is safe only once the old worker closed every handle.
             throw;
         }
+    }
+    // 1.1.x copied the snapshot before the log. Only an exact raw copy
+    // with its companion missing can be completed from the legacy pair.
+    private bool InterruptedCopy(string original, string? root)
+    {
+        using var legacy = new StateDirectory(original, root ?? Path.GetDirectoryName(Path.GetFullPath(original))!, io.Token);
+        long length = files.Length("snapshot.bin");
+        if (length > MaxFile || length != legacy.Length("snapshot.bin") || legacy.Length("journal.ndjson") == 0) return false;
+        io.AllowTransfer(length * 2);
+        using var before = legacy.Read("snapshot.bin")!;
+        using var after = files.Read("snapshot.bin")!;
+        byte[] left = new byte[65536], right = new byte[left.Length];
+        while (length > 0)
+        {
+            io.Token.ThrowIfCancellationRequested();
+            int size = (int)Math.Min(length, left.Length);
+            before.ReadExactly(left, 0, size);
+            after.ReadExactly(right, 0, size);
+            if (!left.AsSpan(0, size).SequenceEqual(right.AsSpan(0, size))) return false;
+            length -= size;
+        }
+        return true;
     }
     internal const int SchemaVersion = 6;
     // Forward-compatible downgrade guard. A newer release migrates into v7+ and
