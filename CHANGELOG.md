@@ -4,8 +4,8 @@
 
 - Compare libraries every fifteen minutes and check metadata daily. On
   Jellyfin 10.11, check for missed episode deletions too.
-- Import existing titles silently. The plugin requests a library scan if
-  needed and waits for a completed scan before finishing an import.
+- Import existing titles silently. Finished libraries can start sending alerts
+  after the first comparison when Jellyfin’s scan history covers every folder.
 - Recheck access before sending and combine overdue additions into one
   summary per outage and bound profile.
 - Group large deletions. A running scan can hold each removal for up to

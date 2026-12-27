@@ -64,10 +64,12 @@
         else if (runtime.health !== 'healthy') {
             var since = runtime.notWorkingSince == null ? '' : ' since ' + date(runtime.notWorkingSince);
             state('Notifications are not working' + since + '.', action || 'Check the Jellyfin logs for delayed alerts or library scans.');
+        } else if (s.BaselineLibrariesRemaining && s.UncoveredStamp == null && !action) {
+            state('Waiting for Jellyfin to complete a library scan.', 'Wait for the next scheduled scan or run “Scan All Libraries” in Jellyfin.');
         } else if (action || s.BaselineLibrariesRemaining || !runtime.lastContact || s.OutboxDepth || runtime.pendingCount) {
-            state(s.BaselineLibrariesRemaining ? 'Waiting for the first library scan to finish.' :
+            state(s.BaselineLibrariesRemaining ? 'Waiting for library indexing to finish.' :
                 !runtime.lastContact || action ? 'Waiting for a successful check.' : 'Waiting to send queued alerts.',
-                action || (s.BaselineLibrariesRemaining ? 'Run a library scan if one has not started.' : 'Reopen this page to check progress.'));
+                action || 'Reopen this page to check progress.');
         } else state('Notifications are working.', 'No action is needed.');
         show('Times', 'Last contact with relay — ' + date(runtime.lastContact) + '\nLast alert accepted by relay — ' + date(s.LastAckAt));
         show('Diagnostics', [

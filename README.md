@@ -118,34 +118,43 @@ because it only sends summaries for the recovery it still tracks.
 See [storage details](docs/state-storage.md) for containment, atomic replacement,
 recovery and residual filesystem limits.
 
-The first comparison indexes existing titles silently. The plugin requests
-one Jellyfin library scan when it discovers new, mapped folders or unfinished
-imports and the scan task is idle. A scan already running counts. Cancelling
-still counts as running. Only a successful comparison after an observed
-**Completed** scan finishes the import, even for an empty library. An unchanged
-finished 1.1.x index needs no new baseline. Previously covered folders can
-resume live callbacks after comparison while a new folder imports silently.
+The first comparison indexes existing titles silently. The plugin never
+starts, queues or cancels a Jellyfin task. On first install or restart, it
+can finish an import on that first comparison if **Scan All Libraries** is
+idle, the last run has status **Completed**, and that run started after
+all current folders were added. The plugin checks the last write time of
+each folder’s `.mblink` shortcut in Jellyfin’s library settings. Renaming the
+library moves those shortcuts with it. A finished 1.1.x index with unchanged
+folders needs no new baseline.
 
-After a cancelled, failed or aborted scan the page still counts the library
-under “Libraries awaiting indexing”. Existing titles in the new folder stay
-silent. The plugin waits for the next scheduled or manual scan without
-repeatedly restarting a cancelled task. To finish sooner, run **Scan All
-Libraries** in Jellyfin and reopen the plugin page after comparison. A
-restart discards unfinished scan evidence and requests a scan again if idle.
-Waiting for a scan to start does not count as an outage. While it runs,
-advancing task progress counts toward the coverage health check.
+If the scan history or a shortcut time is missing, the scan started too
+early, or the last run was cancelled, failed or aborted, the plugin waits
+for the next completed scan. A scan already running or starting during the
+comparison takes precedence. Cancelling still counts as running. After the
+scan completes, the plugin compares titles again before enabling alerts,
+even for an empty library. A restart uses the history Jellyfin saved. A
+crash during a scan can leave the previous result in place.
+
+The page lists unfinished imports under “Libraries awaiting indexing”.
+Wait for the next scheduled scan or run **Scan All Libraries** in Jellyfin
+and reopen the page after comparison. Waiting for a scan to start does not
+count as an outage. While it runs, advancing task progress counts toward
+the coverage health check. Titles in a new folder stay silent during import.
+Previously covered folders can resume live callbacks after comparison.
 
 At startup and every fifteen minutes the plugin compares IDs using one unpaged
-`GetItemIds` query per library over its physical roots. If Jellyfin has mapped
-only some configured folders, those folders get coverage. The others import
-silently when Jellyfin maps them. A library with no physical roots remains
-uncovered. When a missing single root becomes available, its old empty
-comparison cannot authorize live alerts. Finished libraries take priority
-over first imports. A failed first import gets one immediate retry before
-the remaining libraries. Persistent failures retry at the next inventory.
-Each completed comparison renews coverage. The plugin reads unknown IDs and verifies missing titles globally
-before removing or rerouting them. Only logical CollectionFolder IDs appear in
-events. Comparisons preserve the unvisited libraries when new requests arrive.
+`GetItemIds` query per library over its physical roots. A first import with no
+previous coverage pauses after comparison while it waits for a scan. If
+Jellyfin has mapped only some configured folders, those folders can get
+coverage. The others import silently when Jellyfin maps them. A library with
+no physical roots remains uncovered. When a missing single root becomes
+available, its old empty comparison cannot authorize live alerts. Finished
+libraries take priority over first imports. A failed first import gets one
+immediate retry before the remaining libraries. Persistent failures retry
+at the next inventory. Each completed comparison renews coverage. The plugin
+reads unknown IDs and verifies missing titles globally before removing or
+rerouting them. Only logical CollectionFolder IDs appear in events.
+Comparisons preserve the unvisited libraries when new requests arrive.
 
 Metadata updates coalesce by ID separately from additions and removals.
 Library folder changes request a comparison. On 10.11, removing a series or
@@ -309,9 +318,10 @@ counters. Existing titles import silently.
    Keep the snapshot and journal together. Move the original data directory
    intact outside the plugins path. Leave the plugin binaries and separate
    configuration XML in place.
-3. Restart Jellyfin. Wait for a completed library scan and comparison,
-   then reopen the plugin page and check the indexed count. Reopen JellySee
-   on each device to renew registration and profile bindings.
+3. Restart Jellyfin and wait for the first comparison. If the plugin page
+   says it is waiting for a scan, let the next scheduled scan finish or run
+   **Scan All Libraries**. Reopen the page and check the indexed count.
+   Reopen JellySee on each device to renew registration and profile bindings.
 
 Restore a backup only with Jellyfin stopped. A missing journal suffix can
 look valid if it ends at a record boundary. The snapshot alone can omit
