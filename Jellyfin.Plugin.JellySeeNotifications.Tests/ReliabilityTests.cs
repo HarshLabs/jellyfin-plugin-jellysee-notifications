@@ -1558,7 +1558,7 @@ public sealed class ReliabilityTests
             Assert.Equal("not", h.Service.Health().Health); Assert.Equal(Identity.Hash("rotated"), h.Service.Health().SetupId);
             await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
         }
-        using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(1), versioned: true); Assert.Single(reopened.State.Bindings);
+        using var reopened = OpenAfterStop(temp.Path); Assert.Single(reopened.State.Bindings);
     }
 
     [Fact] public async Task EndpointsRequireSignedInSessionAndDiagnosticsRequiresElevation()
@@ -1791,7 +1791,7 @@ public sealed class ReliabilityTests
             }
             finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
         }
-        using var resumed = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var resumed = OpenAfterStop(temp.Path);
         Assert.Equal("pendingAdd", resumed.State.Notices[Id(100)].Stage);
         var pendingRemoval = Assert.Single(resumed.State.Notices.Values, n => n.Op == "rm"); Assert.Equal("pendingRemove", pendingRemoval.Stage);
         var model = new Model(); model.Add(1); var engine = new Engine(resumed, model, "key");
@@ -1822,7 +1822,7 @@ public sealed class ReliabilityTests
                 {
                     // Stop while the metadata call is still pending: only journaled work survives.
                     await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
-                    using var saved = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+                    using var saved = OpenAfterStop(temp.Path);
                     var pending = Assert.Single(saved.State.Notices.Values, n => n.Id == Id(2));
                     Assert.Equal("pendingAdd", pending.Stage); Assert.Equal("live", pending.Origin);
                     Assert.Equal(receivedAt, pending.FirstSeenAt); originalId = pending.EventId;
@@ -2013,7 +2013,7 @@ public sealed class ReliabilityTests
             try { await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp() && !h.Service.Snapshot.StorageUnavailable && h.Service.Snapshot.StateBytes > 0); }
             finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
         }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Single(j.State.Recoveries); Assert.Contains(Identity.Hash(config.Secret), j.State.Recoveries.Keys);
     }
 
@@ -2101,7 +2101,7 @@ public sealed class ReliabilityTests
             clock.Jump(TimeSpan.FromSeconds(seconds)); clock.Advance(TimeSpan.FromSeconds(1));
             await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
             await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
-            using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+            using var j = OpenAfterStop(temp.Path);
             var original = j.State.Notices[Id(100)]; Assert.True(original.Folded || original.EnqueuedSeq <= j.State.Health.QuietThroughSeq); Assert.Equal(first, original.FirstSeenAt); Assert.Equal("live", original.Origin); Assert.False(Rules.Audible(original, clock.GetUtcNow().ToUnixTimeSeconds()));
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
@@ -2135,7 +2135,7 @@ public sealed class ReliabilityTests
         await h.Service.StartAsync(default);
         try { await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8))); }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
-        using var restored = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var restored = OpenAfterStop(temp.Path);
         Assert.All(restored.State.Index.Values, t => Assert.Equal(new[] { Id(9) }, t.Folders));
     }
 
@@ -2221,7 +2221,7 @@ public sealed class ReliabilityTests
             clock.Advance(TimeSpan.FromSeconds(1)); await Pump(clock, () => h.Service.Snapshot.SetupHash == Identity.Hash("rotated") && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Contains(j.State.Bindings.Values, b => b.SetupHash == Identity.Hash("fixture")); Assert.Contains(Identity.Hash("fixture"), j.State.Recoveries.Keys);
     }
 
@@ -2472,7 +2472,7 @@ public sealed class ReliabilityTests
             }
             finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
         }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Equal(65, j.State.Bindings.Count);
         var model = new Model(); model.Add(1);
         long now = clock.GetUtcNow().ToUnixTimeSeconds(); var engine = new Engine(j, model, Identity.ServerKey("fixture"));
@@ -2685,6 +2685,17 @@ public sealed class ReliabilityTests
         while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); await Task.Delay(5); }
     }
     private static async Task Poll(Action action) => await Until(() => { try { action(); return true; } catch (LibraryPendingException) { return false; } });
+    // Stopping never waits for the storage thread, so its files can still be open
+    // for a moment. The service retries; a test that reads them has to do the same.
+    private static Journal OpenAfterStop(string path)
+    {
+        var until = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            try { return new Journal(path, Path.GetDirectoryName(path)!, default, TimeSpan.FromSeconds(10), versioned: true); }
+            catch (IOException) when (DateTime.UtcNow < until) { Thread.Sleep(20); }
+        }
+    }
     internal static async Task Pump(Clock clock, Func<bool> predicate)
     {
         // Only bounds a real hang. Hundreds of reads at about ten milliseconds a
