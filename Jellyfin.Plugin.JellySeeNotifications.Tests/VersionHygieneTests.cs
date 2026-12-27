@@ -18,17 +18,34 @@ public sealed class VersionHygieneTests
     // leaves the disabled record's in-memory status at Restart.
     public class FakeManager : DispatchProxy
     {
+        internal Action? BeforeRead;
         internal List<LocalPlugin> Installed = [];
         internal List<LocalPlugin> Disabled = [];
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             switch (method!.Name)
             {
-                case "get_Plugins": return Installed;
+                case "get_Plugins": BeforeRead?.Invoke(); return Installed;
                 case "DisablePlugin": var p = (LocalPlugin)args![0]!; Disabled.Add(p); p.Manifest.Status = PluginStatus.Restart; return null;
                 default: throw new InvalidOperationException("Hygiene must not call " + method.Name);
             }
         }
+    }
+
+    [Fact] public async Task CleanupCannotHoldHostStartup()
+    {
+        using var entered = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
+        var manager = DispatchProxy.Create<IPluginManager, FakeManager>();
+        ((FakeManager)(object)manager).BeforeRead = () => { entered.Set(); release.Wait(); };
+        var service = new VersionHygiene(manager, Microsoft.Extensions.Logging.Abstractions.NullLogger<VersionHygiene>.Instance);
+        var start = Task.Run(() => service.StartAsync(default));
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+            await start.WaitAsync(TimeSpan.FromSeconds(1));
+            await service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        finally { release.Set(); await start; }
     }
 
     private sealed class Fixture : IDisposable

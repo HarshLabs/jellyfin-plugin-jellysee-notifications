@@ -45,24 +45,35 @@ internal sealed class VersionHygiene(IPluginManager plugins, ILogger<VersionHygi
     internal const string FolderPrefix = "JellySee Notifications_";
     internal Action<string> DeleteFile { get; init; } = File.Delete;
 
+    private volatile bool stopping;
     public Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.IsCancellationRequested)
+            new Thread(() => CleanOlderCopies(cancellationToken)) { IsBackground = true, Name = "JellySee version cleanup" }.Start();
+        return Task.CompletedTask;
+    }
+
+    private void CleanOlderCopies(CancellationToken ct)
     {
         try
         {
             var running = typeof(VersionHygiene).Assembly.GetName().Version;
             string runningDirectory = Path.GetDirectoryName(typeof(VersionHygiene).Assembly.Location) ?? "";
-            if (running is not null && runningDirectory.Length != 0) Run(Guid.Parse(Plugin.PluginId), running, runningDirectory);
+            if (running is not null && runningDirectory.Length != 0) Run(Guid.Parse(Plugin.PluginId), running, runningDirectory, ct);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             logger.LogWarning("[JellySee Notifications] Version hygiene skipped; exceptionType={ExceptionType}", ex.GetType().FullName);
         }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        stopping = true;
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
-    internal void Run(Guid id, Version running, string runningDirectory)
+    internal void Run(Guid id, Version running, string runningDirectory, CancellationToken ct = default)
     {
         string own = Normalize(runningDirectory);
         string? root = Path.GetDirectoryName(own);
@@ -70,6 +81,7 @@ internal sealed class VersionHygiene(IPluginManager plugins, ILogger<VersionHygi
         var tracked = plugins.Plugins.Where(p => !string.IsNullOrEmpty(p.Path)).ToList();
         foreach (string directory in Directory.EnumerateDirectories(root, "*", SearchOption.TopDirectoryOnly))
         {
+            if (stopping || ct.IsCancellationRequested) return;
             try
             {
                 string path = Normalize(directory);
@@ -77,6 +89,7 @@ internal sealed class VersionHygiene(IPluginManager plugins, ILogger<VersionHygi
                 var info = new DirectoryInfo(path);
                 if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                 if (Identify(path, id) is not { } version || version >= running) continue;
+                if (stopping || ct.IsCancellationRequested) return;
                 var record = tracked.FirstOrDefault(p => string.Equals(Normalize(p.Path), path, Comparison));
                 if (record is not null) { DisableTracked(record, version, running); continue; }
                 Clean(path, id, version, running);
