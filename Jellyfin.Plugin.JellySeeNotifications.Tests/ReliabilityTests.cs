@@ -472,13 +472,13 @@ public sealed partial class ReliabilityTests
         Assert.NotEqual(old, Assert.Single(j.State.Notices.Values).OutageId);
     }
 
-    [Fact] public void SummaryAudienceIsCurrentOnEveryRetryAndUnknownIsOmitted()
+    [Fact] public void SummaryAudienceIsCurrentOnEveryRetryAndUnknownDefers()
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path); var m = new Model(); m.Add(1); Bound(j);
         var e = new Engine(j, m, "key"); e.BeginRecovery(Setup, 1000); e.QueueAdd(Id(1), "Movie", Id(100), 1001, Setup, "recovery"); e.AdvanceAdds(1002, _ => { }); e.AdvanceRecovery(Setup, 1002, true);
         var n = Assert.Single(j.State.Notices.Values, n => n.Op == "summary"); Assert.NotEmpty(e.Freshen(n, 1003)!.Audience);
         m.Allowed = false; Assert.Empty(e.Freshen(n, 1004)!.Audience); Assert.Empty(j.State.Notices[n.EventId].Audience);
-        m.Allowed = true; m.Unknown = true; Assert.Empty(e.Freshen(n, 1005)!.Audience);
+        m.Allowed = true; m.Unknown = true; Assert.Throws<LibraryCallException>(() => e.Freshen(n, 1005));
         m.Unknown = false; var fresh = e.Freshen(n, 1006)!; Assert.Equal(n.EventId, fresh.EventId); Assert.Equal(n.FirstSeenAt, fresh.FirstSeenAt);
     }
 
@@ -2076,7 +2076,8 @@ public sealed partial class ReliabilityTests
         var e = new Engine(j, m, "key"); e.BeginRecovery(Setup, 1000); e.QueueAdd(Id(1), "Movie", Id(100), 1001, Setup, "recovery"); e.AdvanceAdds(1002, _ => { }); e.AdvanceRecovery(Setup, 1002, true);
         var summary = Assert.Single(j.State.Notices.Values, n => n.Op == "summary");
         Assert.Equal(1001, e.Freshen(summary, 1100)!.At);
-        var expired = e.Freshen(summary, 2302)!; Assert.Empty(expired.Audience); Assert.Equal(2302, expired.At);
+        Assert.Throws<LibraryPendingException>(() => e.Freshen(summary, 2302));
+        m.SampleAt = 2303; Assert.Equal(2303, e.Freshen(summary, 2303)!.At);
     }
 
     [Theory] [InlineData(-3600, false)] [InlineData(3600, false)] [InlineData(-3600, true)] [InlineData(3600, true)]

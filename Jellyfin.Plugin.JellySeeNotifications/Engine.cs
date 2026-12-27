@@ -20,7 +20,7 @@ public sealed class Engine
         internal string[] Items = items;
         internal int Next;
         internal readonly Queue<string> Pending = new();
-        internal readonly Dictionary<string, long> Proofs = new(StringComparer.Ordinal);
+        internal readonly Dictionary<string, (string Item, long At)> Proofs = new(StringComparer.Ordinal);
     }
     public State State => journal.State;
     // Only a completed decision can excuse an overdue addition. An asynchronous
@@ -96,12 +96,14 @@ public sealed class Engine
             throw;
         }
     }
+    private bool sweepEvidence = true;
     private void CancelNotice(string eventId)
     {
         waitingAdds.Remove(eventId);
         if (!State.Notices.TryGetValue(eventId, out var n)) return;
         if (n.Op == "summary")
         {
+            sweepEvidence = true;
             if (n.OutageId is { } outage && summaryAudiences.Remove(outage, out var cursor))
                 foreach (string id in cursor.Pending.Distinct(StringComparer.Ordinal)) source.CancelAudience(id, []);
         }
@@ -473,8 +475,8 @@ public sealed class Engine
         n = ClockSafe(current);
         if (n.Op == "summary")
         {
-            // Always re-evaluate at submission, including retries; unknown is omitted.
-            var audience = RecoveryAudience(n.OutageId!, now);
+            // Always re-evaluate at submission, including retries. Unknown must never replace a verified audience.
+            var audience = RecoveryAudience(n, now);
             var freshSummary = n with { At = audience.At, Audience = audience.Users }; Put(freshSummary);
             return freshSummary;
         }
@@ -504,13 +506,16 @@ public sealed class Engine
             journal.Commit(new Change { Kind = "unsetup", Key = setup }, new() { Kind = "health", Health = State.Health with { Dropped = State.Health.Dropped + dropped } });
         }
     }
+    private bool HasEnvelope(string outage) => State.Notices.Values.Any(n => n.Op == "summary" && n.OutageId == outage);
+
     internal Recovery BeginRecovery(string setup, long now)
     {
-        if (State.Recoveries.TryGetValue(setup, out var ongoing) && (!ongoing.Complete || ongoing.HasAddition && !ongoing.Emitted)) return ongoing;
-        // Keep the preceding outage until its summary has drained. Reopening cannot create a second envelope.
-        if (ongoing is not null && State.Notices.Values.Any(n => n.Op == "summary" && n.OutageId == ongoing.Id)) return ongoing;
+        if (State.Recoveries.TryGetValue(setup, out var ongoing) && now - ongoing.CutoffAt < 86400 &&
+            (!ongoing.Complete || ongoing.HasAddition && !ongoing.Emitted)) return ongoing;
+        // A sealed outage travels with its own profile envelopes and evidence.
+        // Only the current discovery pass needs the per-setup recovery slot.
         var recovery = new Recovery(Identity.EventId(), setup, now);
-        if (ongoing is null) journal.Commit(new Change { Kind = "recovery", Recovery = recovery });
+        if (ongoing == null || HasEnvelope(ongoing.Id)) journal.Commit(new Change { Kind = "recovery", Recovery = recovery });
         else journal.Commit(new Change { Kind = "unoutage", Key = ongoing.Id }, new() { Kind = "recovery", Recovery = recovery });
         return recovery;
     }
@@ -520,7 +525,7 @@ public sealed class Engine
         var recovery = State.Recoveries.GetValueOrDefault(n.SetupHash) ?? BeginRecovery(n.SetupHash, now);
         // Once assigned, delayed metadata/sender work cannot turn the same discovery into another outage.
         if (n.OutageId is not null && n.OutageId != recovery.Id) return;
-        if (n.OutageId is null && recovery.Complete) recovery = BeginRecovery(n.SetupHash, now);
+        if (n.OutageId is null && (recovery.Complete || now - recovery.CutoffAt >= 86400)) recovery = BeginRecovery(n.SetupHash, now);
 
         var item = new RecoveryItem(n.Id!, recovery.Id, n.SetupHash, n.EventId);
         List<Change> changes = [];
@@ -529,8 +534,9 @@ public sealed class Engine
         if (!State.RecoveryItems.ContainsKey(item.Key) && State.RecoveryItems.Count < State.IndexCapacity) changes.Add(new() { Kind = "recoveryItem", RecoveryItem = item });
         if (changes.Count != 0) journal.Commit(changes.ToArray());
     }
-    private (string[] Users, long At) RecoveryAudience(string outage, long now)
+    private (string[] Users, long At) RecoveryAudience(Notice summary, long now)
     {
+        string outage = summary.OutageId!;
         if (!summaryAudiences.TryGetValue(outage, out var cursor))
         {
             if (summaryAudiences.Count >= 20) summaryAudiences.Remove(summaryAudiences.Keys.First());
@@ -541,13 +547,13 @@ public sealed class Engine
         {
             try
             {
-                var audience = source.Audience(id, [], now);
-                failedAudiences.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp());
+                var audience = this.Evaluate(summary, failedAudiences, () => source.Audience(id, [], now), id);
                 long at = source.AudienceEvaluatedAt(id, now);
-                foreach (var user in audience) cursor.Proofs[user] = Math.Max(cursor.Proofs.GetValueOrDefault(user), at);
+                foreach (var user in audience)
+                    if (!cursor.Proofs.TryGetValue(user, out var proof) || at > proof.At) cursor.Proofs[user] = (id, at);
             }
             catch (LibraryPendingException) { cursor.Pending.Enqueue(id); }
-            catch (Exception ex) when (LookupFailed(ex)) { /* Unknown entitlement grants nothing. */ }
+            catch (Exception ex) when (LookupFailed(ex)) { cursor.Pending.Enqueue(id); throw; }
         }
         int queued = cursor.Pending.Count;
         for (int i = 0; i < queued && BudgetAvailable(); i++) Evaluate(cursor.Pending.Dequeue());
@@ -555,14 +561,27 @@ public sealed class Engine
         if (cursor.Pending.Count != 0 || cursor.Next != cursor.Items.Length) throw new LibraryPendingException();
         var latest = State.RecoveryItems.Values.Where(i => i.OutageId == outage).Select(i => i.Id).ToArray();
         if (latest.Length > cursor.Items.Length) { cursor.Items = latest; throw new LibraryPendingException(); }
+        // Revisit the titles that provided an early grant instead of silently losing
+        // that user when a large recovery takes longer than the freshness window.
+        var stale = cursor.Proofs.Where(p => Rules.Stale(p.Value.At, now)).ToArray();
+        if (stale.Length != 0)
+        {
+            foreach (var pair in stale) cursor.Proofs.Remove(pair.Key);
+            foreach (var id in stale.Select(p => p.Value.Item).Distinct()) cursor.Pending.Enqueue(id);
+            throw new LibraryPendingException();
+        }
         summaryAudiences.Remove(outage);
-        // A long census cannot refresh old positive grants merely by finishing later.
-        var valid = cursor.Proofs.Where(p => !Rules.Stale(p.Value, now)).ToArray();
-        return (valid.Select(p => p.Key).Order(StringComparer.Ordinal).ToArray(), valid.Length == 0 ? now : Math.Min(now, valid.Min(p => p.Value)));
+        return (cursor.Proofs.Keys.Order(StringComparer.Ordinal).ToArray(),
+            cursor.Proofs.Count == 0 ? now : Math.Min(now, cursor.Proofs.Values.Min(p => p.At)));
     }
     internal void AdvanceRecovery(string setup, long now, bool complete, bool waitForApproval = false)
     {
         if (!State.Recoveries.TryGetValue(setup, out var recovery)) return;
+        if (!recovery.Emitted && now - recovery.CutoffAt >= 86400)
+        {
+            ExpireUnissued(recovery);
+            return;
+        }
         if (complete && !recovery.Complete) { recovery = recovery with { Complete = true }; journal.Commit(new Change { Kind = "recovery", Recovery = recovery }); }
         if (waitForApproval || !recovery.HasAddition || recovery.Emitted || !recovery.Complete && now - recovery.CutoffAt < 600) return;
         var profiles = State.Bindings.Values.Where(b => b.SetupHash == setup).Select(b => b.Profile).Distinct().Order(StringComparer.Ordinal).ToArray();
@@ -577,9 +596,40 @@ public sealed class Engine
         }
         journal.Commit(new Change { Kind = "recovery", Recovery = recovery with { Emitted = true } });
     }
+    private void ExpireUnissued(Recovery recovery)
+    {
+        if (!recovery.HasAddition) return;
+        foreach (var n in State.Notices.Values.Where(n => n.Op == "summary" && n.OutageId == recovery.Id).ToArray())
+            Retire(n.EventId);
+        journal.Commit(new Change { Kind = "unoutage", Key = recovery.Id },
+            new() { Kind = "recovery", Recovery = recovery with { HasAddition = false, Complete = true } });
+    }
+
     public void Sweep(long now)
     {
-        foreach (var n in State.Notices.Values.Where(n => Rules.Expired(n, now)).ToArray()) { if (!BudgetAvailable()) { WorkPending = true; break; } Drop(n.EventId); }
+        foreach (var n in State.Notices.Values.Where(n => Rules.Expired(n, now)).ToArray())
+        {
+            if (!BudgetAvailable()) { WorkPending = true; break; }
+            // Renew only an outstanding profile, once. ReadyAt preserves its real
+            // backlog age and the original identity survives a lost acknowledgement.
+            if (n.Op == "summary" && n.QueuedAt == n.ReadyAt && now - n.ReadyAt < 2 * 86400 &&
+                State.RecoveryItems.Values.Any(i => i.OutageId == n.OutageId))
+                Put(n with { QueuedAt = n.ReadyAt + 86400, Audience = [], At = 0 });
+            else Drop(n.EventId);
+        }
+        foreach (var r in State.Recoveries.Values.Where(r => !r.Emitted && r.HasAddition && now - r.CutoffAt >= 86400).ToArray())
+            ExpireUnissued(r);
+        if (sweepEvidence)
+        {
+            sweepEvidence = false;
+            var retained = State.Notices.Values.Where(n => n.Op == "summary").Select(n => n.OutageId)
+                .Concat(State.Recoveries.Values.Where(r => !r.Emitted).Select(r => r.Id)).ToHashSet();
+            foreach (string id in State.RecoveryItems.Values.Select(i => i.OutageId).Distinct().Where(id => !retained.Contains(id)).ToArray())
+            {
+                if (!BudgetAvailable()) { sweepEvidence = WorkPending = true; break; }
+                journal.Commit(new Change { Kind = "unoutage", Key = id });
+            }
+        }
         foreach (var t in State.Tombstones.Values.Where(t => now - t.At >= 86400).ToArray()) { if (!BudgetAvailable()) { WorkPending = true; break; } journal.Commit(new Change() { Kind = "untombstone", Key = t.Id }); }
         // Allow delayed ready additions to match older removals; keep 20 minutes of history.
         foreach (var a in State.Additions.Values.Where(a => now - a.At > 1800).ToArray()) { if (!BudgetAvailable()) { WorkPending = true; break; } journal.Commit(new Change() { Kind = "unaddition", Key = a.Id }); }
