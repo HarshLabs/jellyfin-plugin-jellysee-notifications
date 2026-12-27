@@ -342,6 +342,7 @@ public sealed class NotificationService : BackgroundService
     {
         try { await storageOpened.Task.WaitAsync(TimeSpan.FromSeconds(30), timeProvider, ct); }
         catch (TimeoutException) { /* The supervisor must report a blocked open. */ }
+        bool retry = false;
         long? lastAttempt = null; string lastState = ""; int offset = 0;
         while (!ct.IsCancellationRequested)
         {
@@ -349,7 +350,7 @@ public sealed class NotificationService : BackgroundService
             {
                 var config = configuration(); var s = CurrentSnapshot();
                 string state = Identity.Hash(config.Secret) + ":" + s.RestartRequired + ":" + s.StorageUnavailable + ":" + lanes.Stuck;
-                bool scheduled = lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(10);
+                bool scheduled = lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(retry ? 5 : 10);
                 bool transition = state != lastState && (lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(5));
                 if (config.Enabled && config.RelayOrigin == RelayClient.Origin && config.Secret.Length != 0 && (scheduled || transition) && limiter.TryAcquire())
                 {
@@ -362,7 +363,11 @@ public sealed class NotificationService : BackgroundService
                         Volatile.Write(ref admins, new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none"));
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch (LibraryPendingException) { /* Keep the verified sample until the next heartbeat. */ }
+                    catch (LibraryPendingException)
+                    {
+                        if (!lanes.Stuck && admins.ErrorCode == "requiredCallTimeout")
+                            Volatile.Write(ref admins, admins with { ErrorCode = "none" });
+                    }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; Volatile.Write(ref admins, admins with { ErrorCode = cause }); diagnostics.Record(cause); }
@@ -372,6 +377,7 @@ public sealed class NotificationService : BackgroundService
                     var report = bindings.Skip(offset).Take(32).ToArray();
                     byte[] body = Heartbeat.Encode(host.SystemId, s with { ErrorCode = lanes.Stalled ? "jellyfinStalled" : lanes.Stuck ? "libraryStalled" : s.ErrorCode }, timeProvider, lanes.Stuck, report);
                     var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), config.Secret, "heartbeat", body, [], ct);
+                    retry = !result.Success;
                     RecordExchange(hash, "heartbeat", result);
                     if (result.Success) { offset = bindings.Length == 0 ? 0 : (offset + report.Length) % bindings.Length; Interlocked.Exchange(ref reportedDroppedTotal, s.DroppedTotal); }
                     else limiter.Backoff(result.RetryAfter ?? TimeSpan.FromMinutes(5));
@@ -484,7 +490,8 @@ public sealed class NotificationService : BackgroundService
                     var values = lanes.Users(slice);
                     rosterFailure = null;
                     tooManyUsers = false;
-                    if (error == "tooManyUsers") SetError("none");
+                    if (error == "tooManyUsers" || inventoryComplete && journal.State.Libraries.Count == 0 &&
+                        !lanes.Stuck && error is "libraryStalled" or "jellyfinStalled" or "requiredCallTimeout") SetError("none");
                     return values;
                 }
                 catch (LibraryPendingException) { rosterPending = true; }
@@ -510,6 +517,7 @@ public sealed class NotificationService : BackgroundService
             if (stamp != configStamp)
             {
                 configStamp = stamp; Volatile.Write(ref setupHash, Identity.Hash(config.Secret));
+                engine.CurrentSetup = setupHash;
                 Volatile.Write(ref enabled, configured); inventoryAt = null; reconcileAt = null;
                 schedules.Clear(); inventoryComplete = false; Uncover("none");
             }
@@ -915,9 +923,9 @@ public sealed class NotificationService : BackgroundService
                             List<Change> changes = [];
                             if (!journal.State.Bindings.ContainsKey(b.Key) && retained.Length >= 500)
                             {
-                                var oldest = retained.OrderBy(old => result.CurrentRegistrations!.Contains(Identity.RegistrationRosterKey(old.SetupHash, old.Registration)) ? 1 : 0)
+                                var victim = retained.OrderBy(old => result.CurrentRegistrations!.Contains(Identity.RegistrationRosterKey(old.SetupHash, old.Registration)) ? 1 : 0)
                                     .ThenBy(old => old.Sequence).ThenBy(old => old.BoundAt).ThenBy(old => old.Key, StringComparer.Ordinal).First();
-                                changes.Add(new() { Kind = "unbinding", Key = oldest.Key });
+                                changes.Add(new() { Kind = "unbinding", Key = victim.Key });
                             }
                             changes.Add(new() { Kind = "binding", Binding = b with { Sequence = journal.State.Seq + 1 } });
                             journal.Commit(changes.ToArray());
@@ -1004,10 +1012,10 @@ public sealed class NotificationService : BackgroundService
             }
             if (lanes.Stuck) { SetError(lanes.Stalled ? "jellyfinStalled" : "libraryStalled"); UncoverLibraries(); uncoveredStamp ??= Mono; }
             int outbox = journal.State.Notices.Values.Count(n => n.Stage == "outbox");
-            if (outbox == 0) { oldestStamp = null; oldestId = null; }
+            var oldest = journal.State.Notices.Values.Where(n => n.Stage == "outbox" && n.SetupHash == setupHash).MinBy(n => n.ReadyAt);
+            if (oldest == null) { oldestStamp = null; oldestId = null; }
             else
             {
-                var oldest = journal.State.Notices.Values.Where(n => n.Stage == "outbox").MinBy(n => n.ReadyAt)!;
                 long age = Math.Clamp(now - oldest.ReadyAt, 0, 86400);
                 long observed = Mono - age * timeProvider.TimestampFrequency;
                 if (oldestId != oldest.EventId) { oldestStamp = observed; oldestId = oldest.EventId; }

@@ -966,7 +966,7 @@ public sealed partial class ReliabilityTests
                 int before = h.Posts.Count;
                 clock.Advance(TimeSpan.FromMinutes(10));
                 await Pump(clock, () => h.Service.Snapshot.ErrorCode == "relayUnreachable");
-                clock.Advance(TimeSpan.FromMinutes(5));
+                clock.Advance(TimeSpan.FromMinutes(4));
                 await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
                 Assert.Equal(before + 1, h.Posts.Count);
                 Assert.Equal("healthy", h.Service.Health().Health);
@@ -2644,6 +2644,7 @@ public sealed partial class ReliabilityTests
         }
         public string[] Users(string serverKey)
         {
+            if (Failure == "timeout") throw new LibraryCallException();
             CheckLookup("roster", null);
             return Failure == "duplicate" ? [UserHash, UserHash] : [UserHash];
         }

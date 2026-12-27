@@ -26,8 +26,9 @@ public sealed class Engine
     // Only a completed decision can excuse an overdue addition. An asynchronous
     // retry leaves that decision in force until its result is available.
     private readonly HashSet<string> waitingAdds = new(StringComparer.Ordinal);
+    internal string? CurrentSetup { get; set; }
     internal Notice? OldestPendingAlert(long now) => State.Notices.Values
-        .Where(n => n.Stage == "pendingAdd" && n.EnqueuedSeq > State.Health.QuietThroughSeq &&
+        .Where(n => n.Stage == "pendingAdd" && (CurrentSetup == null || CurrentSetup == n.SetupHash) && n.EnqueuedSeq > State.Health.QuietThroughSeq &&
             Rules.Audible(n, now) && !waitingAdds.Contains(n.EventId)).MinBy(n => n.FirstSeenAt);
 
     private readonly TimeProvider clock;
@@ -57,14 +58,14 @@ public sealed class Engine
                 if (since < stamp) failures.Remove(id);
         }
 
-        internal long? Since(State state)
+        internal long? Since(State state, string? setup)
         {
             // A restored addition and its quiet repair retire separately but check the same title.
             string? first = null;
             bool distinct = false;
             foreach (var key in failures.Keys)
             {
-                if (!state.Notices.ContainsKey(key.EventId)) { failures.Remove(key); continue; }
+                if (!state.Notices.TryGetValue(key.EventId, out var n) || setup != null && n.SetupHash != setup) { failures.Remove(key); continue; }
                 first ??= key.Target;
                 if (key.Target != first) distinct = true;
             }
@@ -76,7 +77,7 @@ public sealed class Engine
     {
         get
         {
-            long? reads = failedReads.Since(State), audiences = failedAudiences.Since(State);
+            long? reads = failedReads.Since(State, CurrentSetup), audiences = failedAudiences.Since(State, CurrentSetup);
             return reads is long r && audiences is long a ? Math.Min(r, a) : reads ?? audiences;
         }
     }
@@ -85,13 +86,13 @@ public sealed class Engine
         try
         {
             T result = read();
-            failures.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp());
+            if (CurrentSetup == null || CurrentSetup == notice.SetupHash) failures.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp());
             return result;
         }
         catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException) && LookupFailed(ex))
         {
             string target = notice.Op == "add" ? notice.Id! : "folders:" + (bulkFolder ?? string.Join(':', notice.Folders));
-            failures.Failed(notice.EventId, target, source.EvaluationStamp ?? clock.GetTimestamp());
+            if (CurrentSetup == null || CurrentSetup == notice.SetupHash) failures.Failed(notice.EventId, target, source.EvaluationStamp ?? clock.GetTimestamp());
             throw;
         }
     }
