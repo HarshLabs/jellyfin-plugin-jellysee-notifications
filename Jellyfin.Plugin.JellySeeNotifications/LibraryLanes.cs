@@ -181,7 +181,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
 
     // The live worker owns all Jellyfin objects. A single call samples the
     // roster and checks up to one wire batch, including reused folder routes.
-    internal Submission Handoff(string setup, Notice[] candidates, Dictionary<string, string[]> evidence, long now)
+    internal Submission Handoff(string setup, Notice[] candidates, Dictionary<string, Engine.Evidence> evidence, long now)
     {
         var generation = Generation;
         long queued = clock.GetTimestamp();
@@ -204,7 +204,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
                         if (!routes.TryGetValue(outage, out var union))
                         {
                             var hashes = new HashSet<string>(StringComparer.Ordinal);
-                            foreach (var id in evidence[outage])
+                            foreach (var id in evidence[outage].Items)
                                 if (compat.Get(id) is { } title && compat.IsTitle(title))
                                     hashes.UnionWith(adapter?.HandoffAudience(title, [], key) ?? compat.Audience(title, [], key));
                             union = hashes.Order(StringComparer.Ordinal).ToArray();

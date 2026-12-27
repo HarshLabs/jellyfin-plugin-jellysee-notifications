@@ -139,4 +139,50 @@ public sealed partial class ReliabilityTests
         Assert.Equal(new[] { UserHash }, result!.Audience);
         Assert.Equal(2204, result.At);
     }
+
+    [Fact] public async Task ExpiredBacklogSealsOnceAcrossWireBatches()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        Seed(temp.Path, now, binding: true);
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(5), versioned: true))
+            j.Commit(Enumerable.Range(1, 51).Select(i => new Change { Kind = "notice", Notice = Event(i) with
+                { Id = Id(i), SetupHash = Identity.Hash("fixture"), FirstSeenAt = now - 2000, QueuedAt = now - 2000 } }).ToArray());
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], CensusIds = [Guid.Parse(Id(1))] };
+        for (int i = 1; i <= 51; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => SentEvents(h).Any() && h.Service.Snapshot.OutboxDepth == 0);
+            await Tick(clock);
+            Assert.Equal("summary", Assert.Single(SentEvents(h)).GetProperty("op").GetString());
+            Assert.Equal(51, fake.AudienceCalls);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public async Task LostWitnessRechecksRemainingEvidence()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        Seed(temp.Path, now, binding: true);
+        string setup = Identity.Hash("fixture");
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(5), versioned: true))
+        {
+            j.Commit(new Change { Kind = "recovery", Recovery = new(Id(5), setup, now, true, Complete: true) });
+            j.Commit(Enumerable.Range(1, 101).Select(i => new Change { Kind = "recoveryItem", RecoveryItem = new(Id(i), Id(5), setup) }).ToArray());
+        }
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], CensusIds = [Guid.Parse(Id(1))] };
+        for (int i = 1; i <= 101; i++) fake.Add(i);
+        fake.OnGet = id => { if (fake.AudienceCalls == 101) { fake.OnGet = null; fake.Items.TryRemove(id, out _); } };
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => SentEvents(h).Any());
+            Assert.Equal(1, Assert.Single(SentEvents(h)).GetProperty("a").GetBytesFromBase64()[0]);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
 }

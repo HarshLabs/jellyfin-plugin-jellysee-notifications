@@ -25,6 +25,8 @@ public sealed class Engine
     public State State => journal.State;
     // Only a completed decision can excuse an overdue addition. An asynchronous
     // retry leaves that decision in force until its result is available.
+    private readonly HashSet<string> emptyOutbox = new(StringComparer.Ordinal);
+    internal bool WaitingForAccess(Notice n) => emptyOutbox.Contains(n.EventId);
     private readonly HashSet<string> waitingAdds = new(StringComparer.Ordinal);
     internal string? CurrentSetup { get; set; }
     internal Notice? OldestPendingAlert(long now) => State.Notices.Values
@@ -103,6 +105,7 @@ public sealed class Engine
     private void CancelNotice(string eventId)
     {
         waitingAdds.Remove(eventId);
+        emptyOutbox.Remove(eventId);
         if (!State.Notices.TryGetValue(eventId, out var n)) return;
         if (n.Op == "summary")
         {
@@ -531,10 +534,12 @@ public sealed class Engine
             n.EnqueuedSeq != current.EnqueuedSeq || n.OutageId != current.OutageId || Rules.Expired(current, now)) return null;
         if (n.Op == "rmlibrary") return n with { At = now };
         if (decision.Gone) { Drop(n.EventId, loss: false); return null; }
+        emptyOutbox.Remove(n.EventId);
         var audience = Evaluate(n, failedAudiences, () => decision.Failure == null ? decision.Audience : throw decision.Failure);
         if (audience.Length == 0 && n.Op != "summary")
         {
             if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false);
+            else emptyOutbox.Add(n.EventId);
             return null;
         }
         return Prepare(current, now) is { } ready ? ready with { At = at, Audience = audience } : null;
@@ -579,7 +584,8 @@ public sealed class Engine
         if (!State.RecoveryItems.ContainsKey(item.Key) && State.RecoveryItems.Count < State.IndexCapacity) changes.Add(new() { Kind = "recoveryItem", RecoveryItem = item });
         if (changes.Count != 0) journal.Commit(changes.ToArray());
     }
-    internal string[] SummaryEvidence(Notice summary, long now)
+    internal sealed record Evidence(string[] Items, string[] Expected);
+    internal Evidence SummaryEvidence(Notice summary, long now)
     {
         // Small outages are checked entirely in the handoff call. For larger
         // ones collect witnesses incrementally, then verify those in that call.
@@ -587,9 +593,10 @@ public sealed class Engine
         if (!summaryAudiences.ContainsKey(outage))
         {
             var items = State.RecoveryItems.Values.Where(i => i.OutageId == outage).Select(i => i.Id).Take(101).ToArray();
-            if (items.Length <= 100) return items;
+            if (items.Length <= 100) return new(items, []);
         }
-        return RecoveryAudience(summary, now).Witnesses;
+        var proof = RecoveryAudience(summary, now);
+        return new(proof.Witnesses, proof.Users);
     }
 
     private (string[] Users, long At, string[] Witnesses) RecoveryAudience(Notice summary, long now)
@@ -624,8 +631,8 @@ public sealed class Engine
         var stale = cursor.Proofs.Where(p => Rules.Stale(p.Value.At, now)).ToArray();
         if (stale.Length != 0)
         {
-            foreach (var pair in stale) cursor.Proofs.Remove(pair.Key);
             foreach (var id in stale.Select(p => p.Value.Item).Distinct()) cursor.Pending.Enqueue(id);
+            foreach (var pair in stale) cursor.Proofs.Remove(pair.Key);
             throw new LibraryPendingException();
         }
         summaryAudiences.Remove(outage);

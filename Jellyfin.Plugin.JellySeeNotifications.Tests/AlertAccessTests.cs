@@ -20,6 +20,9 @@ public sealed partial class ReliabilityTests
             await Pump(clock, () => fake.AudienceCalls > 0);
             await Tick(clock, 20);
             Assert.Equal(1, fake.AudienceCalls);
+            await AdvanceTo(clock, h, clock.GetTimestamp(), 660);
+            Assert.Null(h.Service.Snapshot.OldestReadyStamp);
+            Assert.Equal("healthy", h.Service.Health().Health);
             Assert.Empty(SentEvents(h));
         }
         finally { await h.Service.StopAsync(default); }

@@ -2759,7 +2759,8 @@ public sealed partial class ReliabilityTests
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
         private void Wait(string op) { if (BlockOp != op) return; Interlocked.Increment(ref Entered); ThreadId = Environment.CurrentManagedThreadId; Block!.Wait(); }
         internal void Add(int id) => Items[Id(id)] = new Movie { Id = Guid.ParseExact(Id(id), "N"), Path = Path.Combine(Path.GetTempPath(), "jellysee-fixture-library", id + ".mkv") };
-        public BaseItem? Get(string id) { CheckLookup("metadata", id); var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
+        internal Action<string>? OnGet;
+        public BaseItem? Get(string id) { OnGet?.Invoke(id); CheckLookup("metadata", id); var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
         public string? TitleType(BaseItem item) => item is Movie ? "Movie" : item is MediaBrowser.Controller.Entities.TV.Series ? "Series" : null;
         public bool IsTitle(BaseItem item) => TitleType(item) != null;
         public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, Digest, seq, life); }

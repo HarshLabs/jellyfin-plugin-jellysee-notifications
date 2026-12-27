@@ -965,6 +965,15 @@ public sealed class NotificationService : BackgroundService
                         }
                     }
                 }
+                // Fold the expired backlog independently of relay batch size
+                // and backoff. A slice boundary cannot seal a partial outage.
+                HashSet<string> folding = [];
+                foreach (var n in journal.State.Notices.Values.Where(n => n.Stage == "outbox" && n.Op == "add" &&
+                    (n.Folded || !n.Quiet && (!Rules.Audible(n, now) || n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq))).ToArray())
+                {
+                    if (engine.BudgetAvailable()) engine.Prepare(n, now);
+                    else folding.Add(n.SetupHash);
+                }
                 var pendingSetups = pendingSignals.Where(s => s.Op == "add").Select(s => s.Setup).ToHashSet(StringComparer.Ordinal);
                 var recoveringSetups = journal.State.Notices.Values.Where(n => n.Stage == "pendingAdd" && (n.Origin == "recovery" || n.Folded || n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq)).Select(n => n.SetupHash).ToHashSet(StringComparer.Ordinal);
                 // Freeze only candidates already present when this outage becomes eligible.
@@ -972,7 +981,7 @@ public sealed class NotificationService : BackgroundService
                 var liveRecoveries = journal.State.Recoveries.Values.Where(r => !r.Emitted).Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
                 foreach (string id in recoveryBarriers.Keys.Where(id => !liveRecoveries.Contains(id)).ToArray()) recoveryBarriers.Remove(id);
                 foreach (var recovery in journal.State.Recoveries.Values.Where(r => !r.Emitted && r.HasAddition))
-                    if ((censusComplete && !pendingSetups.Contains(recovery.SetupHash) && !recoveringSetups.Contains(recovery.SetupHash)
+                    if (!folding.Contains(recovery.SetupHash) && (censusComplete && !pendingSetups.Contains(recovery.SetupHash) && !recoveringSetups.Contains(recovery.SetupHash)
                         || recovery.Complete || now - recovery.CutoffAt >= 600) && !recoveryBarriers.ContainsKey(recovery.Id))
                         recoveryBarriers[recovery.Id] = (Interlocked.Read(ref bindSequence), recovery.SetupHash,
                             candidates.Values.Where(b => b.SetupHash == recovery.SetupHash).Select(ReportKey).ToHashSet(StringComparer.Ordinal));
@@ -1057,7 +1066,7 @@ public sealed class NotificationService : BackgroundService
                     var recovery = journal.State.Recoveries.GetValueOrDefault(hash);
                     bool waiting = recovery is not null && recoveryBarriers.TryGetValue(recovery.Id, out var barrier)
                         && (bindAdmittedThrough < barrier.Through || candidates.Values.Any(b => barrier.Keys.Contains(ReportKey(b))));
-                    engine.AdvanceRecovery(hash, now, censusComplete && !pendingSetups.Contains(hash) && !recoveringSetups.Contains(hash), waiting);
+                    if (!folding.Contains(hash)) engine.AdvanceRecovery(hash, now, censusComplete && !pendingSetups.Contains(hash) && !recoveringSetups.Contains(hash), waiting);
                 }
                 // A summary waits for its profile's approvals present at creation. Later registration
                 // churn cannot move that finite barrier; legacy events do not depend on bindings.
@@ -1129,7 +1138,7 @@ public sealed class NotificationService : BackgroundService
             }
             if (lanes.Stuck) { SetError(lanes.Stalled ? "jellyfinStalled" : "libraryStalled"); UncoverLibraries(); uncoveredStamp ??= Mono; }
             int outbox = journal.State.Notices.Values.Count(n => n.Stage == "outbox");
-            var oldest = journal.State.Notices.Values.Where(n => n.Stage == "outbox" && n.SetupHash == setupHash).MinBy(n => n.ReadyAt);
+            var oldest = journal.State.Notices.Values.Where(n => n.Stage == "outbox" && n.SetupHash == setupHash && !engine.WaitingForAccess(n)).MinBy(n => n.ReadyAt);
             if (oldest == null) { oldestStamp = null; oldestId = null; }
             else
             {
@@ -1221,7 +1230,7 @@ public sealed class NotificationService : BackgroundService
                 if (!engine.State.Notices.ContainsKey(id) || timeProvider.GetElapsedTime(stamp) >= TimeSpan.FromSeconds(30))
                     schedule.Deferred.Remove(id);
             List<Notice> candidatesToCheck = [];
-            Dictionary<string, string[]> evidence = new(StringComparer.Ordinal);
+            Dictionary<string, Engine.Evidence> evidence = new(StringComparer.Ordinal);
             HashSet<string> deferred = [];
             int start = schedule.Next % pending.Length;
             for (int i = 0; i < Math.Min(pending.Length, Wire.MaxEvents) && engine.BudgetAvailable(); i++)
@@ -1244,7 +1253,7 @@ public sealed class NotificationService : BackgroundService
             {
                 schedule.Request = new(candidatesToCheck.ToArray(), evidence);
                 var ids = candidatesToCheck.Where(n => n.Op == "add").Select(n => n.Id!)
-                    .Concat(evidence.Values.SelectMany(ids => ids)).ToHashSet(StringComparer.Ordinal);
+                    .Concat(evidence.Values.SelectMany(proof => proof.Items)).ToHashSet(StringComparer.Ordinal);
                 lock (coverageGate) checking[setup] = ids;
             }
         }
@@ -1260,6 +1269,10 @@ public sealed class NotificationService : BackgroundService
         {
             try
             {
+                // A negative over the witnesses alone proves nothing about
+                // the remaining titles. Rebuild the incremental proof first.
+                if (decision.Notice.Op == "summary" && decision.Failure == null &&
+                    work.Evidence[decision.Notice.OutageId!].Expected.Except(decision.Audience).Any()) continue;
                 if (engine.ApplyDecision(decision, checkedBatch.At, Now) is not { } evaluated)
                 {
                     if (engine.State.Notices.ContainsKey(decision.Notice.EventId)) schedule.Deferred[decision.Notice.EventId] = Mono;
@@ -1278,7 +1291,7 @@ public sealed class NotificationService : BackgroundService
         return Wire.Split(host.SystemId, users, fresh).FirstOrDefault();
     }
 
-    private sealed record HandoffWork(Notice[] Notices, Dictionary<string, string[]> Evidence);
+    private sealed record HandoffWork(Notice[] Notices, Dictionary<string, Engine.Evidence> Evidence);
     private sealed class SendSchedule
     {
         private long? at;
