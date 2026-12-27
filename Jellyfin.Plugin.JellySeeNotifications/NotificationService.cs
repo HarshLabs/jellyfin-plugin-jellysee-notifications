@@ -342,6 +342,7 @@ public sealed class NotificationService : BackgroundService
         var reconciliation = new ReconcileQueue();
         var baselineProgress = new Dictionary<string, int>(StringComparer.Ordinal);
         Scan? scan = null;
+        DailyAudit? audit = null;
         var pendingSignals = new Queue<Signal>();
         using var pendingOwner = new PendingSignalOwner(this, pendingSignals);
         var removedThrough = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -504,6 +505,7 @@ public sealed class NotificationService : BackgroundService
                         readingUpdates.Add(id);
                     }
                 }
+                List<Title> refreshed = [];
                 foreach (string id in readingUpdates.Take(250).ToArray())
                 {
                     if (!engine.BudgetAvailable()) break;
@@ -515,7 +517,7 @@ public sealed class NotificationService : BackgroundService
                             readyRequested = true;
                         }
                         else if (journal.State.Index.ContainsKey(id) && lanes.Read(id, now, now) is { } item)
-                            engine.Index(item.Title);
+                            refreshed.Add(item.Title);
                     }
                     catch (LibraryPendingException) { continue; }
                     catch (LibraryCallException) { Uncover("requiredCallTimeout"); }
@@ -523,6 +525,7 @@ public sealed class NotificationService : BackgroundService
                     { SetError("adapterUnavailable"); }
                     readingUpdates.Remove(id);
                 }
+                engine.IndexMany(refreshed, journal.State.Seq);
                 if (Due(inventoryAt, 120) && engine.BudgetAvailable())
                 {
                     try
@@ -558,40 +561,43 @@ public sealed class NotificationService : BackgroundService
                 {
                     try
                     {
-                        scan.Ids ??= lanes.Ids(scan.Library.Id, scan.PassId);
-                        scan.Present ??= scan.Ids.Select(id => id.ToString("N")).ToHashSet(StringComparer.Ordinal);
-                        for (int i = 0; i < 1000 && scan.Position < scan.Ids.Count && engine.BudgetAvailable(); i++)
+                        if (scan.Candidates is null) scan.Compare(lanes.Ids(scan.Library.Id, scan.PassId), journal.State);
+                        if (scan.Position < scan.Candidates!.Length)
                         {
-                            string id = scan.Ids[scan.Position].ToString("N");
-                            var item = lanes.Read(id, now, now);
-                            if (item is not null)
+                            scan.Batch ??= lanes.ReadBatch(scan.PassId, scan.Candidates, scan.Position,
+                                Math.Min(100, scan.Candidates.Length - scan.Position), now);
+                            List<Title> titles = [];
+                            while (scan.BatchPosition < scan.Batch.Length && engine.BudgetAvailable())
                             {
-                                bool known = scan.Known.Contains(id);
-                                if (scan.Library.BaselineComplete && !known && !HasSignalledAdd(id) && !journal.State.Health.IndexFull && !(journal.State.Tombstones.TryGetValue(id, out var tomb) && tomb.Seq > scan.StartSeq))
+                                string id = scan.Candidates[scan.Position];
+                                var item = scan.Batch[scan.BatchPosition++];
+                                bool missing = scan.Position++ >= scan.MissingStart;
+                                if (journal.State.Tombstones.TryGetValue(id, out var tomb) && tomb.Seq > scan.StartSeq) continue;
+                                string origin = scan.WasCovered && now - scan.Library.CoveredUntil <= 1800 &&
+                                    Volatile.Read(ref covered).Contains(scan.Library.Id) ? "live" : "recovery";
+                                if (missing)
                                 {
-                                    string origin = scan.WasCovered && now - scan.Library.CoveredUntil <= 1800 && Volatile.Read(ref covered).Contains(scan.Library.Id) ? "live" : "recovery";
-                                    engine.QueueAdd(id, item.Title.Type, Identity.EventId(), now, setupHash, origin); scan.Known.Add(id); readyRequested = true;
+                                    if (!journal.State.Index.TryGetValue(id, out var currentTitle) || currentTitle.Seq > scan.StartSeq ||
+                                        !currentTitle.Folders.Contains(scan.Library.Id) || HasSignalledAdd(id)) continue;
+                                    if (item is null) engine.Remove(id, Identity.EventId(), now, setupHash, origin);
+                                    else titles.Add(item.Title);
                                 }
-                                if (!scan.Library.BaselineComplete || journal.State.Index.ContainsKey(id)) engine.Index(item.Title, scan.StartSeq);
+                                else if (item != null)
+                                {
+                                    if (!scan.Library.BaselineComplete) titles.Add(item.Title);
+                                    else if (!scan.Known.Contains(id) && !HasSignalledAdd(id) && !journal.State.Health.IndexFull)
+                                    {
+                                        lanes.Remember(id, item);
+                                        engine.QueueAdd(id, item.Title.Type, Identity.EventId(), now, setupHash, origin);
+                                        scan.Known.Add(id); readyRequested = true;
+                                    }
+                                }
                             }
-                            scan.Position++;
+                            engine.IndexMany(titles, scan.StartSeq);
+                            if (scan.BatchPosition == scan.Batch.Length) { scan.Batch = null; scan.BatchPosition = 0; }
                         }
-                        if (scan.Position == scan.Ids.Count)
+                        if (scan.Position == scan.Candidates.Length)
                         {
-                            // The complete ids census is definitive membership, never an empty timeout result.
-                            scan.Removals ??= journal.State.Index.Values.Where(t => t.Folders.Contains(scan.Library.Id) && !scan.Present.Contains(t.Id)).ToArray();
-                            while (scan.RemovalPosition < scan.Removals.Length && engine.BudgetAvailable())
-                            {
-                                var title = scan.Removals[scan.RemovalPosition];
-                                if (journal.State.Index.TryGetValue(title.Id, out var currentTitle) && currentTitle.Folders.Contains(scan.Library.Id) && !HasSignalledAdd(title.Id))
-                                {
-                                    var item = lanes.Read(title.Id, now, now);
-                                    if (item is null) engine.Remove(title.Id, Identity.EventId(), now, setupHash, scan.WasCovered && now - scan.Library.CoveredUntil <= 1800 && Volatile.Read(ref covered).Contains(scan.Library.Id) ? "live" : "recovery");
-                                    else engine.Index(item.Title, scan.StartSeq);
-                                }
-                                scan.RemovalPosition++;
-                            }
-                            if (scan.RemovalPosition != scan.Removals.Length) throw new LibraryPendingException();
                             if (journal.State.Libraries.TryGetValue(scan.Library.DirectoryKey, out var current))
                                 journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
@@ -616,6 +622,17 @@ public sealed class NotificationService : BackgroundService
                 var coverage = Volatile.Read(ref covered);
                 bool allCovered = inventoryComplete && journal.State.Libraries.Values.All(l => coverage.Contains(l.Id));
                 bool censusComplete = allCovered && scan is null;
+                if (scan is null && inventoryComplete && engine.BudgetAvailable() && !lanes.Stuck && (audit != null || journal.State.Index.Count > 0))
+                {
+                    audit ??= new DailyAudit(journal.State, Mono);
+                    try
+                    {
+                        if (audit.Advance(lanes, engine, timeProvider, now)) audit = null;
+                    }
+                    catch (LibraryPendingException) { }
+                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException))
+                    { audit.SkipFailedRead(); SetError("reconcileFailed"); }
+                }
                 if (allCovered)
                 {
                     uncoveredStamp = null;
@@ -627,7 +644,7 @@ public sealed class NotificationService : BackgroundService
                     if (inventoryComplete && activeScan is { Library.BaselineComplete: false } baseline &&
                         !journal.State.Libraries.Values.Any(l => l.BaselineComplete && !coverage.Contains(l.Id)))
                     {
-                        int position = baseline.Position + baseline.RemovalPosition;
+                        int position = baseline.Position;
                         if (position > baselineProgress.GetValueOrDefault(baseline.Library.Id))
                         {
                             baselineProgress[baseline.Library.Id] = position;
@@ -808,7 +825,7 @@ public sealed class NotificationService : BackgroundService
                 Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, TooManyUsers = tooManyUsers, IndexCount = journal.State.Index.Count, StateBytes = journal.DiskBytes,
                 BaselineLibrariesRemaining = journal.State.Libraries.Values.Count(l => !l.BaselineComplete), Bindings = journal.State.Bindings.Values.ToImmutableArray() });
             journal.MaybeCompact(); healthy();
-        }, SetError, ct, (pause, token) => Task.Delay(lanes.Pending && pause == TimeSpan.FromSeconds(1) ? TimeSpan.FromMilliseconds(25) : pause, timeProvider, token));
+        }, SetError, ct, (pause, token) => Task.Delay((lanes.Pending || scan is { Candidates: not null, Batch: null } && !lanes.Stuck) && pause == TimeSpan.FromSeconds(1) ? TimeSpan.FromMilliseconds(25) : pause, timeProvider, token));
     }
     public override void Dispose() { base.Dispose(); lanes.Dispose(); diagnostics.Dispose(); }
     internal static TimeSpan ProbeDelay(SendResult result, int attempts) => result.Retryable ? Responses.RetryDelay(attempts, result.RetryAfter, 0.5) : result.RetryAfter is { } hint && hint > TimeSpan.FromMinutes(15) ? hint : TimeSpan.FromMinutes(15);
@@ -861,14 +878,49 @@ public sealed class NotificationService : BackgroundService
         public bool Due(TimeProvider clock) => at is null || clock.GetElapsedTime(at.Value) >= wait;
         public void Delay(TimeProvider clock, TimeSpan delay) { at = clock.GetTimestamp(); wait = delay; }
     }
+    // Walk a stable set at a uniform rate over a day. A newer update or
+    // removal always wins over an outstanding audit sample.
+    private sealed class DailyAudit(State state, long began)
+    {
+        private readonly string[] ids = state.Index.Keys.Order(StringComparer.Ordinal).ToArray();
+        private int position;
+        private long? startSeq;
+        public void SkipFailedRead()
+        {
+            // A bad record must not pin the rest of the index.
+            position++;
+            startSeq = null;
+        }
+        public bool Advance(LibraryLanes lanes, Engine engine, TimeProvider time, long now)
+        {
+            int due = (int)(ids.Length * Math.Min(1, time.GetElapsedTime(began).TotalDays));
+            if (position < due)
+            {
+                startSeq ??= engine.State.Seq;
+                var items = lanes.ReadBatch("audit", ids, position, Math.Min(100, due - position), now);
+                engine.IndexMany(items.OfType<ItemSnapshot>().Select(i => i.Title).Where(t => engine.State.Index.ContainsKey(t.Id)), startSeq.Value);
+                position += items.Length;
+                startSeq = null;
+            }
+            return position == ids.Length && time.GetElapsedTime(began).TotalDays >= 1;
+        }
+    }
     private sealed class Scan(Library library, long seq, State state, bool wasCovered, long epoch)
     {
         public string PassId { get; } = Identity.EventId();
         public Library Library { get; } = library;
-        public IReadOnlyList<Guid>? Ids { get; set; }
-        public HashSet<string>? Present { get; set; }
-        public Title[]? Removals { get; set; }
-        public int RemovalPosition { get; set; }
+        public string[]? Candidates { get; private set; }
+        public int MissingStart { get; private set; }
+        public ItemSnapshot?[]? Batch { get; set; }
+        public int BatchPosition { get; set; }
+        public void Compare(IReadOnlyList<Guid> ids, State current)
+        {
+            var present = ids.Select(id => id.ToString("N")).ToHashSet(StringComparer.Ordinal);
+            var candidates = present.Where(id => !Library.BaselineComplete || !Known.Contains(id)).ToList();
+            MissingStart = candidates.Count;
+            candidates.AddRange(current.Index.Values.Where(t => t.Folders.Contains(Library.Id) && !present.Contains(t.Id)).Select(t => t.Id));
+            Candidates = candidates.ToArray();
+        }
         public HashSet<string> Known { get; } = state.DiscoveryKnowledge();
         public long StartSeq { get; } = seq;
         public bool WasCovered { get; } = wasCovered;

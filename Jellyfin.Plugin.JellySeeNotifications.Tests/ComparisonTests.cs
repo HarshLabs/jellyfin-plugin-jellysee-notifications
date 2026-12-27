@@ -144,4 +144,75 @@ public sealed partial class ReliabilityTests
         }
         finally { await h.Service.StopAsync(default); }
     }
+
+    [Fact] public async Task QuarterHourComparesIdsAndRenewsCoverageWithoutRereadingKnownTitles()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        for (int i = 1; i <= 24; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.Reads.Clear();
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                clock.Advance(TimeSpan.FromMinutes(16));
+                await Pump(clock, () => fake.Queries.Count > pass);
+                await Tick(clock, 35);
+                Assert.Empty(fake.Reads);
+            }
+            fake.Add(25);
+            clock.Advance(TimeSpan.FromMinutes(16));
+            await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "add"));
+            Assert.Equal(new[] { Id(25) }, fake.Reads.ToArray());
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public async Task BaselineBatchesLaneCallsAndDurableWrites()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        for (int i = 1; i <= 300; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Equal(300, fake.Reads.Count);
+        }
+        finally { await h.Service.StopAsync(default); }
+        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        Assert.Equal(300, j.State.Index.Count);
+        Assert.InRange(j.State.Seq, 1, 12);
+        Assert.InRange(clock.GetTimestamp() / clock.TimestampFrequency, 0, 80);
+    }
+
+    [Fact] public async Task DailyAuditSpreadsRepairsAndLetsLiveWorkPass()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        for (int i = 1; i <= 24; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.Reads.Clear(); fake.Digest = "aaaaaaaaaaaaaaaa";
+            clock.Advance(TimeSpan.FromHours(12)); await Tick(clock, 45);
+            Assert.Equal(12, fake.Reads.Count);
+            fake.BlockOp = "get"; fake.BlockedId = Id(13); fake.Block = release;
+            clock.Advance(TimeSpan.FromHours(1)); await Pump(clock, () => fake.Entered != 0);
+            fake.Digest = null; fake.Add(25); h.EmitAdd(25);
+            await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "add"));
+            fake.Digest = "aaaaaaaaaaaaaaaa"; release.Set(); await Tick(clock);
+            clock.Advance(TimeSpan.FromHours(11)); await Tick(clock, 45);
+            Assert.Equal(24, fake.Reads.Count(id => id != Id(25)));
+        }
+        finally { release.Set(); await h.Service.StopAsync(default); }
+        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        Assert.All(j.State.Index.Values.Where(i => i.Id != Id(25)), item => Assert.Equal(fake.Digest, item.ProviderDigest));
+    }
 }

@@ -203,15 +203,38 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     public ItemSnapshot? Read(string id, long queuedAt, long now)
     {
         if (items.TryGetValue(id, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20)) return cached.Item;
-        var result = Live.Poll("item:" + id + ":" + readEpoch, () =>
-        {
-            var item = compat.Get(id);
-            if (item is null || !compat.IsTitle(item)) return null;
-            var t = compat.Describe(item, 0, 0);
-            return new ItemSnapshot(t with { Folders = t.Folders.ToArray() }, compat.Ready(item, now, now), compat.Series(item));
-        });
+        var result = Live.Poll("item:" + id + ":" + readEpoch, () => Describe(id, now));
+        Remember(id, result);
+        return result;
+    }
+    private ItemSnapshot? Describe(string id, long now)
+    {
+        var item = compat.Get(id);
+        if (item is null || !compat.IsTitle(item)) return null;
+        var t = compat.Describe(item, 0, 0);
+        return new(t with { Folders = t.Folders.ToArray() }, compat.Ready(item, now, now), compat.Series(item));
+    }
+    internal void Remember(string id, ItemSnapshot? result)
+    {
         if (items.Count >= 2048) items.Remove(items.MinBy(p => p.Value.At).Key);
-        items[id] = (clock.GetTimestamp(), result); return result;
+        items[id] = (clock.GetTimestamp(), result);
+    }
+    // Census batches never occupy the live queue. Yield early on slow storage.
+    internal ItemSnapshot?[] ReadBatch(string pass, string[] ids, int start, int count, long now)
+    {
+        string request = "batch:" + pass + ":" + start;
+        Census.ForgetOther("batch:", request);
+        return Census.Poll(request, () =>
+        {
+            long began = clock.GetTimestamp();
+            List<ItemSnapshot?> results = new(count);
+            for (int i = start; i < start + count; i++)
+            {
+                results.Add(Describe(ids[i], now));
+                if (clock.GetElapsedTime(began) >= TimeSpan.FromSeconds(1)) break;
+            }
+            return results.ToArray();
+        });
     }
     internal void Invalidate(string id)
     {

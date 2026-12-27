@@ -171,33 +171,34 @@ public sealed class Engine
             PutRestoredAdd(notice, notice with { EventId = eventId == notice.EventId ? Identity.EventId() : eventId, Life = Life(id), Origin = origin, FirstSeenAt = now, Quiet = true, Folded = false, OutageId = null, CoverageId = coverageId });
         return authorityRetained;
     }
-    public void Index(BaseItem item, long passSeq = long.MaxValue) => IndexMany([item], passSeq);
-    public void IndexMany(IEnumerable<BaseItem> items, long passSeq, Action<string>? error = null)
+    public void Index(BaseItem item, long passSeq = long.MaxValue)
+    {
+        if (source.Read(item.Id.ToString("N"), 0, 0) is { } snapshot) Index(snapshot.Title, passSeq);
+    }
+    internal void Index(Title title, long passSeq = long.MaxValue) => IndexMany([title], passSeq);
+    internal void IndexMany(IEnumerable<Title> titles, long passSeq)
     {
         List<Change> batch = [];
-        foreach (var item in items)
+        int remaining = State.IndexCapacity - State.Index.Count;
+        bool full = State.Health.IndexFull;
+        foreach (var title in titles)
         {
-            try
+            if (State.Tombstones.TryGetValue(title.Id, out var dead) && dead.Seq > passSeq) continue;
+            if (State.Index.TryGetValue(title.Id, out var existing))
             {
-                var snapshot = source.Read(item.Id.ToString("N"), 0, 0);
-                if (snapshot is null || State.Tombstones.TryGetValue(snapshot.Title.Id, out var dead) && dead.Seq > passSeq) continue;
-                if (!State.Index.ContainsKey(snapshot.Title.Id) && State.Index.Count + batch.Count >= State.IndexCapacity) continue;
-                batch.Add(new Change { Kind = "title", Title = snapshot.Title with { Seq = State.Seq + 1, Life = Life(snapshot.Title.Id) } });
-                if (batch.Count == 100) { journal.Commit(batch.ToArray()); batch.Clear(); }
+                if (existing.Seq > passSeq || existing.Type == title.Type && existing.ProviderDigest == title.ProviderDigest &&
+                    existing.Folders.SequenceEqual(title.Folders)) continue;
             }
-            catch (LibraryPendingException) { WorkPending = true; }
-            catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { error?.Invoke("itemEvaluationFailed"); }
+            else if (remaining-- <= 0)
+            {
+                if (!full) batch.Add(new() { Kind = "health", Health = State.Health with { IndexFull = true } });
+                full = true;
+                continue;
+            }
+            batch.Add(new() { Kind = "title", Title = title with { Seq = State.Seq + 1, Life = Life(title.Id) } });
+            if (batch.Count >= 100) { journal.Commit(batch.ToArray()); batch.Clear(); }
         }
         if (batch.Count != 0) journal.Commit(batch.ToArray());
-    }
-    internal void Index(Title title, long passSeq = long.MaxValue)
-    {
-        if (State.Tombstones.TryGetValue(title.Id, out var dead) && dead.Seq > passSeq) return;
-        if (!State.Index.ContainsKey(title.Id) && State.Index.Count >= State.IndexCapacity)
-        { if (!State.Health.IndexFull) journal.Commit(new Change { Kind = "health", Health = State.Health with { IndexFull = true } }); return; }
-        var described = title with { Seq = State.Seq + 1, Life = Life(title.Id) };
-        if (State.Index.TryGetValue(title.Id, out var existing) && existing.Type == described.Type && existing.ProviderDigest == described.ProviderDigest && existing.Folders.SequenceEqual(described.Folders)) return;
-        journal.Commit(new Change { Kind = "title", Title = described });
     }
     public void Remove(string id, string eventId, long now, string setup, string origin = "live", bool quiet = false)
     {

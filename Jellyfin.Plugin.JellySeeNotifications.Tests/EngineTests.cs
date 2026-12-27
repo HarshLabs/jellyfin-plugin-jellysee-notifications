@@ -190,7 +190,7 @@ public sealed class EngineTests
         foreach (int i in Enumerable.Range(1, 10001)) fake.Add(i);
         using (var journal = new Journal(temp.Path))
         {
-            var engine = new Engine(journal, fake, "key"); engine.IndexMany(fake.Items.Values, journal.State.Seq);
+            var engine = new Engine(journal, fake, "key"); engine.IndexMany(fake.Items.Values.Select(i => fake.Describe(i, 0, 0)), journal.State.Seq);
             Assert.Equal(10001, journal.State.Index.Count); Assert.InRange(journal.State.Seq, 1, 101);
             fake.Folders = [Id(9)]; engine.Index(fake.Get(Id(1))!); journal.Compact();
             Assert.InRange(new FileInfo(System.IO.Path.Combine(temp.Path, "snapshot.bin")).Length, 1, 10001L * 104 + 1024);

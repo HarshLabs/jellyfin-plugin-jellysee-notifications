@@ -1043,7 +1043,7 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
-        const int titles = 340;
+        const int titles = 34_000;
         for (int i = 1; i <= titles; i++) fake.Add(i);
         if (!firstInstall)
         {
@@ -1060,19 +1060,22 @@ public sealed partial class ReliabilityTests
             if (!firstInstall)
             {
                 await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+                // Covered passes only need reads for differences. Confirm
+                // transfers to another folder without individual removals.
+                fake.CensusIds = [];
+                fake.DescribeFolders = [Id(9)];
                 clock.Advance(TimeSpan.FromMinutes(16));
             }
             // Keep every read below its deadline while a single pass spans more
             // than two heartbeat intervals and the entire coverage grace period.
-            int start = firstInstall ? 0 : titles;
-            await Pump(clock, () => fake.Reads.Count > start);
+            await Pump(clock, () => fake.Reads.Count > 0);
             for (int i = 0; i < 250; i++)
             {
                 int before = fake.Reads.Count;
                 clock.Advance(TimeSpan.FromSeconds(8));
                 await Pump(clock, () => fake.Reads.Count > before);
             }
-            Assert.InRange(fake.Reads.Count - start, 251, titles - 1);
+            Assert.InRange(fake.Reads.Count, 251, titles - 1);
             Assert.Equal(!firstInstall, h.Service.CoveredLibraries.Contains(Id(8)));
             Assert.Equal("healthy", h.Service.Health().Health);
             if (!firstInstall) Assert.Null(h.Service.Snapshot.UncoveredStamp);
