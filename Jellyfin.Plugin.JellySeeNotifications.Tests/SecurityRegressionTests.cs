@@ -326,7 +326,8 @@ public sealed class SecurityRegressionTests
                 new Change { Kind = "health", Health = new Health(Dropped: 999) },
                 new Change { Kind = "notice", Notice = Event(99999) } } }));
         }
-        using var recovered = new Journal(temp.Path);
+        // This checks the replay limit, not how fast the machine reads the largest journal.
+        using var recovered = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(120));
         Assert.True(recovered.RecoveredCorruption); Assert.Equal(State.Capacity, recovered.State.Notices.Count);
         Assert.Equal(State.Capacity, recovered.State.Seq); Assert.Equal(0, recovered.State.Health.Dropped); recovered.State.ValidateInvariants();
     }

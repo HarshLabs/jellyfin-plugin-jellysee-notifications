@@ -73,7 +73,8 @@ public sealed class StateIoRegressionTests
         using var ct = new CancellationTokenSource(); using var blocked = new ManualResetEventSlim();
         var entered = new TaskCompletionSource<Thread>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cleaned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var worker = new StateIoWorker(ct.Token, IoTimeout, () => cleaned.TrySetResult());
+        // A slow machine must not reach the storage deadline before the cancellation.
+        using var worker = new StateIoWorker(ct.Token, cancel ? TimeSpan.FromSeconds(30) : IoTimeout, () => cleaned.TrySetResult());
         try
         {
             var call = Task.Run(() => worker.Invoke(() => { entered.TrySetResult(Thread.CurrentThread); blocked.Wait(); }));
