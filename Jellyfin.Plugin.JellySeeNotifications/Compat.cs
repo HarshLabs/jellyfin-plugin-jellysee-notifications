@@ -58,8 +58,8 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     }
     public bool Ready(BaseItem item, long queuedAt, long now) => Rules.Ready(TitleType(item)!, item.ProviderIds.Count > 0, item.DateLastRefreshed != default, queuedAt, now);
     public string? Series(BaseItem item) => item is Episode e && e.SeriesId != Guid.Empty ? e.SeriesId.ToString("N") : null;
-    // Only the live worker touches the server objects. The event thread just
-    // advances the generation, including when an update races the query.
+    // Only the live worker reads the cached roster.
+    internal Action<Guid>? AdminRevoked;
     private TimeProvider? clock;
     private long generation;
     private (long Generation, long At, User[] Users)? roster;
@@ -70,8 +70,17 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         clock = time;
         users.OnUserUpdated += UserUpdated;
     }
-    internal void StopRoster() => users.OnUserUpdated -= UserUpdated;
-    private void UserUpdated(object? sender, EventArgs args) => ResetRoster();
+    internal void StopRoster() { users.OnUserUpdated -= UserUpdated; AdminRevoked = null; }
+    private static bool EnabledAdmin(User user) => !user.HasPermission(PermissionKind.IsDisabled) && user.HasPermission(PermissionKind.IsAdministrator);
+    private void UserUpdated(object? sender, Jellyfin.Data.Events.GenericEventArgs<User> args)
+    {
+        ResetRoster();
+        try
+        {
+            if (args?.Argument is { } user && !EnabledAdmin(user)) AdminRevoked?.Invoke(user.Id);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { /* Never interrupt Jellyfin's update. */ }
+    }
     internal void ResetRoster() => Interlocked.Increment(ref generation);
     // Only the ID table can use a timed sample. Policy changes need not raise an event.
     private User[] BoundedUsers(long? queued = null)
@@ -88,7 +97,7 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     }
     public string[] Users(string serverKey) => BoundedUsers().Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).ToArray();
     public string[] AdminUserHashes(string serverKey) => AdminUserHashes(serverKey, clock?.GetTimestamp() ?? 0);
-    internal string[] AdminUserHashes(string serverKey, long queued) => BoundedUsers(queued).Where(u => !u.HasPermission(PermissionKind.IsDisabled) && u.HasPermission(PermissionKind.IsAdministrator)).Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).Take(65).ToArray();
+    internal string[] AdminUserHashes(string serverKey, long queued) => BoundedUsers(queued).Where(EnabledAdmin).Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).Take(65).ToArray();
     public string[] Audience(BaseItem? item, string[] folders, string key) =>
         Audience(item, folders, key, clock?.GetTimestamp() ?? 0);
     internal string[] Audience(BaseItem? item, string[] folders, string key, long queued)

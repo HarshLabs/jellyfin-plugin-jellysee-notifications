@@ -92,7 +92,11 @@ public sealed class NotificationService : BackgroundService
         this.stateRetryDelay = stateRetryDelay ?? Task.Delay; this.timeProvider = timeProvider ?? TimeProvider.System;
         utcAnchor = new(this.timeProvider.GetUtcNow().ToUnixTimeSeconds(), Mono);
         snapshot = new() { ProgressStamp = Mono };
-        lanes = new(compat, Identity.ServerKey(host.SystemId), this.timeProvider, tasks);
+        string serverKey = Identity.ServerKey(host.SystemId);
+        if (compat is JellyfinCompat adapter)
+            adapter.AdminRevoked = id => ImmutableInterlocked.Update(ref admins,
+                static (a, hash) => a with { Hashes = a.Hashes.Remove(hash) }, Identity.UserHash(serverKey, id));
+        lanes = new(compat, serverKey, this.timeProvider, tasks);
         relayHealth = new(this.timeProvider);
         limiter = new(this.timeProvider); diagnostics = new(statePaths, this.timeProvider);
         channel = Channel.CreateBounded<Signal>(new BoundedChannelOptions(State.Capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest }, lost =>
@@ -263,16 +267,19 @@ public sealed class NotificationService : BackgroundService
                     lastAttempt = Mono; lastState = state;
                     try
                     {
+                        var previous = Volatile.Read(ref admins);
                         var sample = await lanes.Admins(ct);
                         var hashes = sample.Hashes;
                         bool overflow = hashes.Length > 64;
-                        Volatile.Write(ref admins, new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none"));
+                        // A revocation can arrive even after roster enumeration, before publication.
+                        AdminSnapshot next = new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none");
+                        if (!ReferenceEquals(Interlocked.CompareExchange(ref admins, next, previous), previous)) throw new LibraryPendingException();
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (LibraryPendingException) { /* Keep the verified sample until the next heartbeat. */ }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
-                    { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; Volatile.Write(ref admins, admins with { ErrorCode = cause }); diagnostics.Record(cause); }
+                    { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; ImmutableInterlocked.Update(ref admins, a => a with { ErrorCode = cause }); diagnostics.Record(cause); }
                     s = CurrentSnapshot();
                     string hash = Identity.Hash(config.Secret);
                     var bindings = s.Bindings.Where(b => b.SetupHash == hash).ToArray();

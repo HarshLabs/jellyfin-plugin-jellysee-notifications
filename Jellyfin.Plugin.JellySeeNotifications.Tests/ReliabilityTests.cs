@@ -4,6 +4,10 @@ using System.Net;
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using Jellyfin.Data;
+using Jellyfin.Data.Events;
+using Jellyfin.Database.Implementations.Enums;
+using User = Jellyfin.Database.Implementations.Entities.User;
 using Jellyfin.Plugin.JellySeeNotifications.Core;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
@@ -776,6 +780,77 @@ public sealed class ReliabilityTests
             Assert.False(beat.RootElement.GetProperty("storageUnavailable").GetBoolean());
         }
         finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    private sealed class UpdatingUser() : User("old", "auth", "reset")
+    {
+        internal Action? OnCheck;
+        public override ICollection<Jellyfin.Database.Implementations.Entities.Permission> Permissions
+        {
+            get { Interlocked.Exchange(ref OnCheck, null)?.Invoke(); return base.Permissions; }
+        }
+    }
+
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task AdminLossBeforeHangSurvivesAnOlderLookupAndTheWarningDelay(bool disabled)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        var views = Directory.CreateDirectory(Path.Combine(temp.Path, "views"));
+        var old = new UpdatingUser { Id = Guid.NewGuid() };
+        var remaining = new User("remaining", "auth", "reset") { Id = Guid.NewGuid() };
+        old.SetPermission(PermissionKind.IsAdministrator, true);
+        remaining.SetPermission(PermissionKind.IsAdministrator, true);
+        EventHandler<GenericEventArgs<User>>? updated = null;
+        int hang = 0, entered = 0;
+        var manager = Proxy<IUserManager>((method, args) =>
+        {
+            if (method.Name == "add_OnUserUpdated") { updated = (EventHandler<GenericEventArgs<User>>)args![0]!; return null; }
+            if (method.Name == "remove_OnUserUpdated") return null;
+            if (Volatile.Read(ref hang) != 0) { Interlocked.Increment(ref entered); release.Wait(); }
+            return new User[] { old, remaining };
+        });
+        var adapter = new JellyfinCompat(Proxy<ILibraryManager>((_, _) => new List<MediaBrowser.Model.Entities.VirtualFolderInfo>()),
+            manager, Proxy<IServerApplicationPaths>((_, _) => views.FullName));
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, adapter: adapter);
+        await h.Service.StartAsync(default);
+        try
+        {
+            int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
+            await Pump(clock, () => Beats() == 1 && h.Service.Snapshot.UncoveredStamp is null);
+            Assert.Equal(2, h.Service.Snapshot.AdminUserHashes.Length);
+            long verified = h.Service.Snapshot.AdminStamp;
+            var changed = new User("changed", "auth", "reset") { Id = old.Id };
+            changed.SetPermission(PermissionKind.IsAdministrator, disabled);
+            changed.SetPermission(PermissionKind.IsDisabled, disabled);
+            void LoseAccess()
+            {
+                updated!(manager, new(changed));
+                Volatile.Write(ref hang, 1);
+            }
+            // Race a demotion after enumeration, while the old user's permissions are being read.
+            if (disabled) LoseAccess();
+            else
+            {
+                old.OnCheck = LoseAccess;
+                clock.Advance(TimeSpan.FromMinutes(10));
+                await Pump(clock, () => Beats() == 2);
+            }
+            await Pump(clock, () => Volatile.Read(ref entered) != 0);
+            for (int i = 0; i < 4; i++)
+            {
+                int before = Beats();
+                clock.Advance(TimeSpan.FromMinutes(11));
+                await Pump(clock, () => Beats() > before);
+                using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+                Assert.True(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+            }
+            // First heartbeat past the relay's 30-minute wait, 33 minutes after the first stuck report.
+            using var warning = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.Equal(Identity.UserHash(Identity.ServerKey("fixture"), remaining.Id),
+                Assert.Single(warning.RootElement.GetProperty("adminUserHashes").EnumerateArray()).GetString());
+            Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
+        }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
     [Fact] public async Task UserUpdateDuringAdminLookupKeepsVerifiedListWithoutError()
@@ -2663,7 +2738,7 @@ public sealed class ReliabilityTests
         internal ServiceHarness(string path, Clock clock, PluginConfiguration config, Func<(string Directory, string Root)>? paths = null,
             Func<TimeSpan, CancellationToken, Task>? retry = null, RecordingLog? logger = null,
             Func<string, string, CancellationToken, StateOwnership, Journal>? factory = null, CompatFake? compat = null,
-            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null)
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null, IJellyfinCompat? adapter = null)
         {
             Config = config; Compat = compat ?? new CompatFake();
             Relay = new RelayClient(new Handler(async (request, ct) =>
@@ -2686,7 +2761,7 @@ public sealed class ReliabilityTests
                 if (method.Name == "add_ItemUpdated") Updated += (EventHandler<ItemChangeEventArgs>)args![0]!;
                 if (method.Name == "remove_ItemUpdated") Updated -= (EventHandler<ItemChangeEventArgs>)args![0]!;
                 return null;
-            }), Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
+            }), adapter ?? Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
                 () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
         }
         public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3))); Relay.Dispose(); }
