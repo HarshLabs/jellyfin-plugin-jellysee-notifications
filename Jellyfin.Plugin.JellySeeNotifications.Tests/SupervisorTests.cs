@@ -1,13 +1,6 @@
 using System.Net;
 using System.Text.Json;
-using Jellyfin.Data;
-using Jellyfin.Data.Events;
-using Jellyfin.Database.Implementations.Enums;
-using User = Jellyfin.Database.Implementations.Entities.User;
 using Jellyfin.Plugin.JellySeeNotifications.Core;
-using MediaBrowser.Controller;
-using MediaBrowser.Controller.Entities;
-using MediaBrowser.Controller.Library;
 using Xunit;
 using static Jellyfin.Plugin.JellySeeNotifications.Tests.ProtocolTests;
 
