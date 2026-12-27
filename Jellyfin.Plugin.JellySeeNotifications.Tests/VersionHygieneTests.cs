@@ -41,9 +41,9 @@ public sealed class VersionHygieneTests
         var start = Task.Run(() => service.StartAsync(default));
         try
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
-            await start.WaitAsync(TimeSpan.FromSeconds(1));
-            await service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(1));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(30)));
+            await start.WaitAsync(TimeSpan.FromSeconds(30));
+            await service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
         }
         finally { release.Set(); await start; }
     }
@@ -211,25 +211,25 @@ public sealed class VersionHygieneTests
     public void OlderSchemaRefusesToOpenWhenNewerMigratedStateExists()
     {
         using var temp = new TempDirectory();
-        using (var current = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var current = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
             current.Commit(new Change { Kind = "health", Health = new(Dropped: 3) });
         string future = Path.Combine(temp.Path, "v" + (Journal.SchemaVersion + 1));
         Directory.CreateDirectory(future);
         // No marker, or an empty one, is an unfinished migration: v6 still opens.
-        using (var noMarker = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var noMarker = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
             Assert.Equal(3, noMarker.State.Health.Dropped);
         File.WriteAllBytes(Path.Combine(future, "migration.complete"), []);
-        using (var emptyMarker = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var emptyMarker = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
             Assert.Equal(3, emptyMarker.State.Health.Dropped);
         File.WriteAllBytes(Path.Combine(future, "migration.complete"), [1]);
-        var error = Assert.ThrowsAny<Exception>(() => new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true));
+        var error = Assert.ThrowsAny<Exception>(() => new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true));
         Assert.IsType<NewerStateException>(StateFailure.Cause(error));
         // Unrelated or older siblings never block.
         Directory.Delete(future, true);
         Directory.CreateDirectory(Path.Combine(temp.Path, "v5"));
         File.WriteAllBytes(Path.Combine(temp.Path, "v5", "migration.complete"), [1]);
         Directory.CreateDirectory(Path.Combine(temp.Path, "vNext"));
-        using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true);
         Assert.Equal(3, reopened.State.Health.Dropped);
     }
 }

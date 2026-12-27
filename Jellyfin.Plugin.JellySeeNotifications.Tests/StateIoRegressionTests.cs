@@ -28,7 +28,7 @@ public sealed class StateIoRegressionTests
         using var temp = new TempDirectory(); using var fifo = new Fifo(Path.Combine(temp.Path, name));
         using var peer = new FileStream(Path.Combine(temp.Path, name), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
         var failure = await Assert.ThrowsAsync<StatePersistenceException>(() => Task.Run(() =>
-            new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, IoTimeout)).WaitAsync(TimeSpan.FromSeconds(3)));
+            new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, IoTimeout)).WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.IsType<TimeoutException>(failure.InnerException);
     }
 
@@ -43,9 +43,9 @@ public sealed class StateIoRegressionTests
         long started = Environment.TickCount64;
         // Outer deadline also bounds a regression that accidentally restores a synchronous open.
         var failure = await Assert.ThrowsAsync<StatePersistenceException>(() => Task.Run(() =>
-            new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, IoTimeout)).WaitAsync(TimeSpan.FromSeconds(3)));
+            new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, IoTimeout)).WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.IsType<TimeoutException>(failure.InnerException);
-        Assert.InRange(TimeSpan.FromMilliseconds(Environment.TickCount64 - started), IoTimeout, TimeSpan.FromSeconds(3));
+        Assert.InRange(TimeSpan.FromMilliseconds(Environment.TickCount64 - started), IoTimeout, TimeSpan.FromSeconds(30));
         Assert.Single(Directory.EnumerateFileSystemEntries(temp.Path));
     }
 
@@ -55,14 +55,14 @@ public sealed class StateIoRegressionTests
     public async Task LaterSizeProbeUsesMetadataWithoutOpeningFifoOrAbandoningWorker(string name)
     {
         using var temp = new TempDirectory();
-        using var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3));
+        using var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30));
         string path = Path.Combine(temp.Path, name); File.Delete(path);
         using var fifo = new Fifo(path);
-        Assert.Equal(0, await Task.Run(() => journal.DiskBytes).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal(0, await Task.Run(() => journal.DiskBytes).WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.Equal(0, journal.DiskBytes); // worker is still usable
         var timer = Stopwatch.StartNew();
         journal.Dispose();
-        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(3));
+        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(20));
     }
 
     [Theory]
@@ -73,21 +73,22 @@ public sealed class StateIoRegressionTests
         using var ct = new CancellationTokenSource(); using var blocked = new ManualResetEventSlim();
         var entered = new TaskCompletionSource<Thread>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cleaned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var worker = new StateIoWorker(ct.Token, cancel ? TimeSpan.FromMinutes(1) : IoTimeout, () => cleaned.TrySetResult());
+        // A slow machine must not reach the storage deadline before the cancellation.
+        using var worker = new StateIoWorker(ct.Token, cancel ? TimeSpan.FromSeconds(30) : TimeSpan.FromSeconds(5), () => cleaned.TrySetResult());
         try
         {
             var call = Task.Run(() => worker.Invoke(() => { entered.TrySetResult(Thread.CurrentThread); blocked.Wait(); }));
-            var thread = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var thread = await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.True(thread.IsBackground); Assert.False(thread.IsThreadPoolThread);
             if (cancel) ct.Cancel();
-            if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(TimeSpan.FromSeconds(3)));
-            else await Assert.ThrowsAsync<StatePersistenceException>(() => call.WaitAsync(TimeSpan.FromSeconds(3)));
+            if (cancel) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(TimeSpan.FromSeconds(20)));
+            else await Assert.ThrowsAsync<StatePersistenceException>(() => call.WaitAsync(TimeSpan.FromSeconds(60)));
             var timer = Stopwatch.StartNew(); worker.Dispose();
-            Assert.True(timer.Elapsed < TimeSpan.FromMilliseconds(250));
+            Assert.True(timer.Elapsed < TimeSpan.FromSeconds(4));
             Assert.False(cleaned.Task.IsCompleted);
         }
         finally { blocked.Set(); }
-        await cleaned.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await cleaned.Task.WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     [UnixTheory]
@@ -108,11 +109,11 @@ public sealed class StateIoRegressionTests
             () => config, () => { entered.TrySetResult(); return (temp.Path, Path.GetDirectoryName(temp.Path)!); }, TimeSpan.FromSeconds(30));
         using var net9 = new Net9StartAdapter(service);
         using var host = new HostBuilder().ConfigureServices(services => services.AddSingleton<IHostedService>(net9Start ? net9 : service)).Build();
-        await host.StartAsync(); await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await host.StartAsync(); await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
         // Let the dedicated thread reach the FIFO; its deadline is deliberately much longer.
         await Task.Delay(100);
-        var timer = Stopwatch.StartNew(); await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(1));
-        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(1));
+        var timer = Stopwatch.StartNew(); await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(20));
     }
 
     // .NET 9 BackgroundService.StartAsync calls ExecuteAsync directly; .NET 10

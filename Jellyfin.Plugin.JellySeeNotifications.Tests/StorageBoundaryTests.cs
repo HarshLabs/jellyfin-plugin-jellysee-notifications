@@ -17,17 +17,41 @@ public sealed partial class ReliabilityTests
         }
     }
 
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "io")]
+    private static extern ref StateIoWorker Worker(Journal journal);
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "extraTicks")]
+    private static extern ref long ExtraTicks(StateIoWorker worker);
+
+    // The grant and its effect are checked apart, so neither depends on how
+    // fast the machine replays a large file.
     [Fact] public void LargeReplayAndCompactionExtendTheBaseDeadline()
     {
         using var temp = new TempDirectory();
-        using (var journal = new Journal(temp.Path))
+        using (var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(300)))
         {
             FillRecovery(journal, 50000);
             journal.Compact();
         }
-        using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromMilliseconds(100));
+        using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(300));
+        Assert.True(ExtraTicks(Worker(reopened)) > TimeSpan.TicksPerSecond);
         Assert.Equal(50000, reopened.State.Index.Count);
+        _ = reopened.DiskBytes; Assert.Equal(0, ExtraTicks(Worker(reopened)));
         reopened.Compact();
+        Assert.True(ExtraTicks(Worker(reopened)) > TimeSpan.TicksPerSecond);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void OnlyGrantedTransferTimeExtendsTheDeadline(bool granted)
+    {
+        using var release = new ManualResetEventSlim();
+        using var worker = new StateIoWorker(default, TimeSpan.FromMilliseconds(200), () => { });
+        try
+        {
+            void Work() { if (granted) worker.AllowTransfer(2 * Journal.MaxFile); release.Wait(TimeSpan.FromMilliseconds(1000)); }
+            if (granted) worker.Invoke(Work);
+            else Assert.Throws<StatePersistenceException>(() => worker.Invoke(Work));
+        }
+        finally { release.Set(); }
     }
 
     [Theory, InlineData(true), InlineData(false)]
@@ -79,7 +103,7 @@ public sealed partial class ReliabilityTests
     [Fact] public void CombinedRecoveryAndOriginalObligationsRemainReplayable()
     {
         using var temp = new TempDirectory();
-        using (var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(60)))
+        using (var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(300)))
         {
             FillRecovery(journal, State.IndexCapacity);
             for (int i = 1; i <= State.IndexCapacity; i++)
@@ -106,7 +130,7 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory();
         string[] audience = Enumerable.Range(1, Wire.MaxUsers).Select(i => i.ToString("x16")).ToArray();
-        using (var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(60)))
+        using (var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(300)))
         {
             FillRecovery(journal, 150000);
             for (int i = 1; i <= State.Capacity; i++)
