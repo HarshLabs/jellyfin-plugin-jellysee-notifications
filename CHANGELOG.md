@@ -25,12 +25,13 @@
   consecutive setup password rejections, lost relay contact and an invalid
   relay address.
 - If the plugin cannot evaluate one new title's alert, local health flags it
-  after twenty minutes. That alone does not trigger an administrator warning.
+  from twenty to thirty minutes after it was added. After that the alert is
+  too old to send. That alone does not trigger an administrator warning.
 - Warn administrators when lookups keep failing, Jellyfin hangs or relay
   contact is lost. After a successful lookup, the plugin can use the
   verified administrator list for up to one hour.
-- One missed contact or a first indexing pass that keeps making progress
-  no longer counts as an outage.
+- One missed contact no longer counts as an outage, and neither does a long
+  first indexing while it progresses without errors.
 - Keep sending during large imports. Titles waiting together share one user
   lookup, and finished item reads no longer block it.
 - Jellyfin 10.11 uses 1.1.2.0 and Jellyfin 12 uses 1.1.2.1.
