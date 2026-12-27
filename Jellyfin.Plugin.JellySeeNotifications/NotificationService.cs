@@ -1003,15 +1003,11 @@ public sealed class NotificationService : BackgroundService
                         }
                     }
                 }
-                // Fold the expired backlog independently of relay batch size
-                // and backoff. A slice boundary cannot seal a partial outage.
-                HashSet<string> folding = [];
-                foreach (var n in journal.State.Notices.Values.Where(n => n.Stage == "outbox" && n.Op == "add" &&
-                    (n.Folded || !n.Quiet && (!Rules.Audible(n, now) || n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq))).ToArray())
-                {
-                    if (engine.BudgetAvailable()) engine.Prepare(n, now);
-                    else folding.Add(n.SetupHash);
-                }
+                // Folding happens at send time, respecting backoff. Do not
+                // seal between batches, even if the recovery cutoff has passed.
+                var folding = journal.State.Notices.Values.Where(n => n.Stage == "outbox" && n.Op == "add" &&
+                    n.OutageId == null && (n.Folded || !n.Quiet && (!Rules.Audible(n, now) || n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq)))
+                    .Select(n => n.SetupHash).ToHashSet(StringComparer.Ordinal);
                 var pendingSetups = pendingSignals.Where(s => s.Op == "add").Select(s => s.Setup).ToHashSet(StringComparer.Ordinal);
                 var recoveringSetups = journal.State.Notices.Values.Where(n => n.Stage == "pendingAdd" && (n.Origin == "recovery" || n.Folded || n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq)).Select(n => n.SetupHash).ToHashSet(StringComparer.Ordinal);
                 // Freeze only candidates already present when this outage becomes eligible.
