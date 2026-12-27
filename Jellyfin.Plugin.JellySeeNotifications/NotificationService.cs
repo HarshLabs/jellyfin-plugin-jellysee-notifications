@@ -135,7 +135,7 @@ public sealed class NotificationService : BackgroundService
     }
     private readonly HashSet<string> dirtyLibraries = new(StringComparer.Ordinal);
     private bool inventoryChanged;
-    private readonly HashSet<LibraryRoot> importing = [];
+    private HashSet<LibraryRoot> importing = [];
     private enum BaselineWait { None, FirstRefresh, Running }
     private sealed class Baseline(string[] locations)
     {
@@ -747,13 +747,13 @@ public sealed class NotificationService : BackgroundService
                             var mapped = roots.Where(r => r.Resolved).ToLookup(r => r.Id);
                             var changed = previous.Where(old => !byId.TryGetValue(old.Id, out var next) ||
                                 old.DirectoryKey != next.DirectoryKey || !old.Locations.SequenceEqual(next.Locations)).ToArray();
-                            var imports = new Dictionary<string, LibraryRoot[]>(StringComparer.Ordinal);
+                            var entering = new HashSet<LibraryRoot>();
                             foreach (var next in poll.Current.Where(l => !l.BaselineComplete))
                             {
                                 var prior = journal.State.Libraries.GetValueOrDefault(next.DirectoryKey);
                                 var sealedRoots = prior != null && (prior.BaselineComplete || prior.CoveredUntil > 0)
                                     ? prior.Locations.ToHashSet(StringComparer.Ordinal) : [];
-                                imports[next.Id] = mapped[next.Id].Where(r => !sealedRoots.Contains(Identity.Hash(r.Path))).ToArray();
+                                entering.UnionWith(mapped[next.Id].Where(r => !sealedRoots.Contains(Identity.Hash(r.Path))));
                             }
                             bool requestRefresh = false;
                             lock (coverageGate)
@@ -793,12 +793,12 @@ public sealed class NotificationService : BackgroundService
                                     baselines.Remove(old.Id);
                                     if (scan?.Library.Id == old.Id) scan = null;
                                 }
-                                importing.Clear();
-                                foreach (var (id, entering) in imports)
+                                importing = entering;
+                                foreach (var next in poll.Current)
                                 {
-                                    importing.UnionWith(entering);
-                                    if (baselines.ContainsKey(id)) continue;
-                                    baselines.Add(id, new(byId[id].Locations)
+                                    string id = next.Id;
+                                    if (next.BaselineComplete || baselines.ContainsKey(id)) continue;
+                                    baselines.Add(id, new(next.Locations)
                                     {
                                         Observed = worker == null ? null : timeProvider.GetUtcNow().UtcDateTime
                                     });
