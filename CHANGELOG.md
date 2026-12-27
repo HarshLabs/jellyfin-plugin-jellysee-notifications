@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.2.0
+
+- Send alerts again on Jellyfin 10.11.9 and later. Jellyfin renamed the call
+  that lists users, so the previous version loaded there, sent nothing and
+  still reported healthy. One build now works on both sides of that change.
+- Load on Jellyfin 10.11.0 to 10.11.7. The previous version was built against
+  10.11.8, so older servers installed it and then marked it NotSupported.
+- Report healthy only while alerts can really be sent. Failing user or access
+  lookups, a rejected setup password, lost relay contact and overdue additions
+  now show, so the app's own alerts can take over and administrators are
+  warned. A deliberate wait, one damaged title or one missed contact does not
+  count as an outage, and neither does a long first indexing that progresses.
+- Keep sending during large imports. Finished lookups can no longer block the
+  user list that is needed to send them.
+- Keep the administrators' warning working while Jellyfin itself hangs.
+- Look up the users once for a group of titles instead of once per title.
+- Check every build against Jellyfin 10.11.0, 10.11.6, 10.11.8, 10.11.9,
+  10.11.11, 12.0 and 12.4, and run all tests on both builds.
+- Jellyfin 10.11 uses 1.1.2.0; Jellyfin 12 uses 1.1.2.1.
+
 ## 1.1.1.0
 
 - Never let an older copy of the plugin take over again. On Windows, Jellyfin
