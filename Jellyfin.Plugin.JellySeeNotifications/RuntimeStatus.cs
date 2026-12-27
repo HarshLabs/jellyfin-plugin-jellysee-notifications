@@ -146,7 +146,11 @@ internal sealed class DiagnosticsRing : IDisposable
             if (input is null || input.Length > MaxBytes) return;
             byte[] bytes = new byte[input.Length]; input.ReadExactly(bytes);
             var recovered = System.Text.Encoding.UTF8.GetString(bytes).Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                .Select(line => JsonSerializer.Deserialize<DiagnosticEntry>(line)).Where(e => e is not null && CauseCodes.Allowed.Contains(e.Cause) && double.IsFinite(e.MonotonicSeconds)).Select(e => e!).TakeLast(1024).ToArray();
+                .Select(line =>
+                {
+                    try { return JsonSerializer.Deserialize<DiagnosticEntry>(line); }
+                    catch (JsonException) { return null; }
+                }).Where(e => e is not null && CauseCodes.Allowed.Contains(e.Cause) && double.IsFinite(e.MonotonicSeconds)).Select(e => e!).TakeLast(1024).ToArray();
             lock (gate) entries = recovered.Concat(entries).TakeLast(1024).ToImmutableArray();
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { }
@@ -157,14 +161,18 @@ internal sealed class DiagnosticsRing : IDisposable
         {
             var path = paths();
             using var files = new StateDirectory(Path.Combine(path.Directory, "diagnostics"), path.Root, stop.Token);
-            byte[] bytes;
-            lock (gate) bytes = JsonSerializer.SerializeToUtf8Bytes(entries);
-            // Fixed-size records; reserve space for encoding and delimiters.
-            if (bytes.Length > MaxBytes) return;
-            using var output = files.Rewrite("diagnostics.ndjson", null, 0);
-            DiagnosticEntry[] current = Read();
-            foreach (var line in current) { output.Write(JsonSerializer.SerializeToUtf8Bytes(line)); output.WriteByte(10); }
-            output.Flush(true);
+            var temp = files.Create("diagnostics.ndjson.tmp");
+            try
+            {
+                foreach (var line in Read())
+                {
+                    JsonSerializer.Serialize(temp.Stream, line);
+                    temp.Stream.WriteByte(10);
+                    if (temp.Stream.Position > MaxBytes) return;
+                }
+                files.Replace(temp.Name, temp.Stream, "diagnostics.ndjson");
+            }
+            finally { temp.Stream.Dispose(); files.Discard(temp.Name); }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { /* Optional diagnostics must never affect delivery. */ }
     }

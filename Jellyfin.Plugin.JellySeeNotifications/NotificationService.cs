@@ -28,6 +28,9 @@ public sealed class NotificationService : BackgroundService
     private readonly Func<string, string, CancellationToken, StateOwnership, Journal> openJournal;
     private readonly DiagnosticsRing diagnostics;
     private readonly HeartbeatLimiter limiter;
+    // The relay's windows span every journal session in this process.
+    private readonly Dictionary<string, SendSchedule> schedules = new(StringComparer.Ordinal);
+    private readonly Queue<long> sentAt = new(), eventSentAt = new(), bindingSentAt = new();
     private readonly RelayHealth relayHealth;
     // Serialize only the start of a request with configuration publication.
     // Never wait for an HTTP response while holding the lock.
@@ -354,7 +357,6 @@ public sealed class NotificationService : BackgroundService
                     await stateRetryDelay(TimeSpan.FromSeconds(1), ct);
                 }
                 if (ct.IsCancellationRequested) break;
-                diagnostics.Record("stateRecovered");
                 failures = Math.Min(failures + 1, 10);
                 await stateRetryDelay(TimeSpan.FromSeconds(Math.Min(300, 1 << (failures - 1))), ct);
             }
@@ -438,7 +440,7 @@ public sealed class NotificationService : BackgroundService
         lanes.NewSession();
         lock (coverageGate) checking.Clear();
         var engine = new Engine(journal, lanes, Identity.ServerKey(host.SystemId), timeProvider, ct);
-        SetError(journal.RecoveredCorruption ? "stateRecovered" : "none");
+        SetError(journal.RecoveredCorruption || error is "stateUnavailable" or "restartRequired" ? "stateRecovered" : "none");
         Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
         storageOpened.TrySetResult();
         lock (coverageGate) { libraryRoots = []; importing.Clear(); baselines.Clear(); }
@@ -468,11 +470,7 @@ public sealed class NotificationService : BackgroundService
         var pendingSignals = new Queue<Signal>();
         using var pendingOwner = new PendingSignalOwner(this, pendingSignals);
         var removedThrough = new Dictionary<string, long>(StringComparer.Ordinal);
-        var schedules = new Dictionary<string, SendSchedule>(StringComparer.Ordinal);
         var batchStarted = new Dictionary<string, long>(StringComparer.Ordinal);
-        var sentAt = new Queue<long>();
-        var eventSentAt = new Queue<long>();
-        var bindingSentAt = new Queue<long>();
         var reportedBindings = new HashSet<string>(StringComparer.Ordinal);
         var refreshBindings = new HashSet<string>(StringComparer.Ordinal);
         var resolvedBindings = new HashSet<string>(StringComparer.Ordinal);
@@ -555,7 +553,13 @@ public sealed class NotificationService : BackgroundService
                 configStamp = stamp; Volatile.Write(ref setupHash, Identity.Hash(config.Secret));
                 engine.CurrentSetup = setupHash;
                 Volatile.Write(ref enabled, configured); inventoryAt = null; reconcileAt = null;
-                schedules.Clear(); lanes.InvalidateAccess();
+                foreach (var schedule in schedules.Values)
+                {
+                    schedule.Request = null;
+                    schedule.Deferred.Clear();
+                    schedule.Next = 0;
+                }
+                lanes.InvalidateAccess();
                 lock (coverageGate) checking.Clear();
                 inventoryComplete = false; Uncover("none");
             }
@@ -938,6 +942,7 @@ public sealed class NotificationService : BackgroundService
                         || recovery.Complete || now - recovery.CutoffAt >= 600) && !recoveryBarriers.ContainsKey(recovery.Id))
                         recoveryBarriers[recovery.Id] = (Interlocked.Read(ref bindSequence), recovery.SetupHash,
                             candidates.Values.Where(b => b.SetupHash == recovery.SetupHash).Select(ReportKey).ToHashSet(StringComparer.Ordinal));
+                foreach (string hash in schedules.Keys.Where(h => !credentials.ContainsKey(h)).ToArray()) schedules.Remove(hash);
                 foreach (var hash in credentials.Keys) if (!schedules.ContainsKey(hash)) schedules[hash] = new();
                 while (sentAt.TryPeek(out long prior) && timeProvider.GetElapsedTime(prior) >= TimeSpan.FromMinutes(1)) sentAt.Dequeue();
                 while (bindingSentAt.TryPeek(out long bindingAt) && timeProvider.GetElapsedTime(bindingAt) >= TimeSpan.FromMinutes(1)) bindingSentAt.Dequeue();
@@ -969,6 +974,9 @@ public sealed class NotificationService : BackgroundService
                     foreach (var b in report) bindingReportOrder[ReportKey(b)] = ++reportOrder;
                     long reportStarted = Mono;
                     var result = await post;
+                    var bindingSchedule = schedules[bindingGroup.Key];
+                    if (result.Success) bindingSchedule.Attempts = 0;
+                    else bindingSchedule.Delay(timeProvider, ProbeDelay(result, ++bindingSchedule.Attempts, bindingGroup.Key));
                     RecordExchange(bindingGroup.Key, "bindings", result);
                     // Network waiting consumes the HTTP deadline, not the loop's bounded processing budget.
                     slice += Mono - reportStarted;
@@ -1008,7 +1016,7 @@ public sealed class NotificationService : BackgroundService
                         if (bindWaiters.Remove(ReportKey(b), out var waiters))
                             foreach (var waiter in waiters) waiter.TrySetResult(accepted && currentSetup);
                     }
-                    if (!result.Success) schedules[bindingGroup.Key].Delay(timeProvider, ProbeDelay(result, ++schedules[bindingGroup.Key].Attempts));
+
                 }
                 foreach (string hash in credentials.Keys)
                 {
@@ -1069,7 +1077,7 @@ public sealed class NotificationService : BackgroundService
                                     schedule.Delay(timeProvider, TimeSpan.FromSeconds(result.Accepted.Count == batch.Events.Length ? 0 : 30));
                                 }
                                 else
-                                { schedule.Delay(timeProvider, ProbeDelay(result, ++schedule.Attempts)); }
+                                { schedule.Delay(timeProvider, ProbeDelay(result, ++schedule.Attempts, group.Key)); }
                             }
                         }
                         catch (LibraryPendingException) { }
@@ -1111,7 +1119,9 @@ public sealed class NotificationService : BackgroundService
         }, SetError, ct, (pause, token) => Task.Delay((lanes.Pending || scan is { Candidates: not null, Batch: null } && !lanes.Stuck) && pause == TimeSpan.FromSeconds(1) ? TimeSpan.FromMilliseconds(25) : pause, timeProvider, token));
     }
     public override void Dispose() { base.Dispose(); lanes.Dispose(); diagnostics.Dispose(); }
-    internal static TimeSpan ProbeDelay(SendResult result, int attempts) => result.Retryable ? Responses.RetryDelay(attempts, result.RetryAfter, 0.5) : result.RetryAfter is { } hint && hint > TimeSpan.FromMinutes(15) ? hint : TimeSpan.FromMinutes(15);
+    internal static TimeSpan ProbeDelay(SendResult result, int attempts, string setup = "") => result.Retryable
+        ? Responses.RetryDelay(attempts, result.RetryAfter, Convert.ToUInt16(Identity.Hash(setup + ":" + attempts)[..4], 16) / 65535d)
+        : result.RetryAfter is { } hint && hint > TimeSpan.FromMinutes(15) ? hint : TimeSpan.FromMinutes(15);
     private static bool ReconcileInventory(Journal journal, Engine engine, InventoryResult poll, long now, string setup)
     {
         bool changed = false;
