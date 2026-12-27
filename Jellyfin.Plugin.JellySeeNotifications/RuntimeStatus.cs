@@ -8,6 +8,7 @@ namespace Jellyfin.Plugin.JellySeeNotifications;
 
 internal sealed record RuntimeSnapshot
 {
+    internal bool RelayFailed { get; init; }
     public string ErrorCode { get; init; } = "stateUnavailable";
     public string SetupHash { get; init; } = "";
     public string BootId { get; init; } = Identity.EventId();
@@ -35,6 +36,49 @@ internal static class CauseCodes
 {
     internal static readonly HashSet<string> Allowed = new(StringComparer.Ordinal)
     { "none", "relayUnreachable", "unauthorized", "tooManyUsers", "indexFull", "stateRecovered", "inventoryIncomplete", "itemEvaluationFailed", "reconcileFailed", "invalidConfiguration", "adapterUnavailable", "stateUnavailable", "libraryStalled", "jellyfinStalled", "channelDropped", "requiredCallTimeout", "restartRequired" };
+}
+
+// Heartbeats run independently of binding and event submissions. Contact
+// and credential evidence spans routes, but each route owns its own cause.
+internal sealed class RelayHealth(TimeProvider clock)
+{
+    private readonly Dictionary<string, string> failures = new();
+    private string setup = "";
+    private int rejections;
+    private long? lastSuccess, firstFailure;
+
+    internal bool Record(string hash, string route, SendResult result)
+    {
+        lock (failures)
+        {
+            if (hash != setup)
+            {
+                setup = hash; failures.Clear(); rejections = 0; lastSuccess = firstFailure = null;
+            }
+            rejections = result.ErrorCode == "unauthorized" ? Math.Min(2, rejections + 1) : 0;
+            if (result.Success)
+            {
+                lastSuccess = clock.GetTimestamp(); firstFailure = null;
+                failures.Remove(route);
+                return false;
+            }
+            firstFailure ??= clock.GetTimestamp();
+            bool changed = failures.GetValueOrDefault(route) != result.ErrorCode;
+            failures[route] = result.ErrorCode;
+            return changed;
+        }
+    }
+
+    internal RuntimeSnapshot Apply(RuntimeSnapshot snapshot)
+    {
+        lock (failures)
+        {
+            if (setup != snapshot.SetupHash || failures.Count == 0) return snapshot;
+            bool failed = rejections >= 2 || firstFailure != null && Heartbeat.Age(clock, lastSuccess ?? firstFailure) >= 900;
+            string cause = failures.ContainsValue("unauthorized") ? "unauthorized" : failures.Values.First();
+            return snapshot with { RelayFailed = failed, ErrorCode = snapshot.ErrorCode == "none" ? cause : snapshot.ErrorCode };
+        }
+    }
 }
 
 // One monotonic rolling window across all supervisor sessions and all attempts.
@@ -137,7 +181,7 @@ public static class Heartbeat
         return Encode(server, new RuntimeSnapshot { ErrorCode = error, StorageUnavailable = error == "stateUnavailable", ProgressStamp = clock.GetTimestamp(), OutboxDepth = state.Notices.Values.Count(n => n.Stage == "outbox"), Dropped = state.Health.Dropped - state.Health.ReportedDropped, DroppedTotal = state.Health.Dropped, LastAckAt = state.Health.LastAckAt, IndexFull = state.Health.IndexFull, TooManyUsers = tooManyUsers, IndexCount = state.Index.Count, StateBytes = bytes, BaselineLibrariesRemaining = state.Libraries.Values.Count(l => !l.BaselineComplete) }, clock, false);
     }
     internal static long Age(TimeProvider clock, long? stamp) => stamp is null ? 0 : Math.Clamp((long)clock.GetElapsedTime(stamp.Value).TotalSeconds, 0, 86400);
-    internal static bool Healthy(RuntimeSnapshot s, TimeProvider clock, bool stuck) => !s.RestartRequired && !s.StorageUnavailable && !stuck && s.ErrorCode is not ("requiredCallTimeout" or "libraryStalled" or "jellyfinStalled" or "stateUnavailable" or "restartRequired") && Age(clock, s.ProgressStamp) <= 300 && Age(clock, s.OldestReadyStamp) <= 600 && !s.IndexFull && !s.TooManyUsers && Age(clock, s.UncoveredStamp) <= 1800;
+    internal static bool Healthy(RuntimeSnapshot s, TimeProvider clock, bool stuck) => !s.RelayFailed && !s.RestartRequired && !s.StorageUnavailable && !stuck && s.ErrorCode is not ("requiredCallTimeout" or "libraryStalled" or "jellyfinStalled" or "stateUnavailable" or "restartRequired") && Age(clock, s.ProgressStamp) <= 300 && Age(clock, s.OldestReadyStamp) <= 600 && !s.IndexFull && !s.TooManyUsers && Age(clock, s.UncoveredStamp) <= 1800;
     internal static byte[] Encode(string server, RuntimeSnapshot s, TimeProvider clock, bool stuck, IEnumerable<Binding>? bindings = null)
     {
         if (!CauseCodes.Allowed.Contains(s.ErrorCode)) throw new InvalidDataException("Invalid health code");

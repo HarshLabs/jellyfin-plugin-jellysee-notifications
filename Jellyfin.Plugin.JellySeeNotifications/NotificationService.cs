@@ -26,6 +26,12 @@ public sealed class NotificationService : BackgroundService
     private readonly Func<string, string, CancellationToken, StateOwnership, Journal> openJournal;
     private readonly DiagnosticsRing diagnostics;
     private readonly HeartbeatLimiter limiter;
+    private readonly RelayHealth relayHealth;
+    private void RecordExchange(string hash, string route, SendResult result)
+    {
+        if (hash == Identity.Hash(configuration().Secret) && relayHealth.Record(hash, route, result))
+            diagnostics.Record(result.ErrorCode);
+    }
     private readonly Channel<Signal> channel;
     private readonly Channel<BindWork> bindQueue = Channel.CreateBounded<BindWork>(64);
     private readonly object bindGate = new();
@@ -41,7 +47,7 @@ public sealed class NotificationService : BackgroundService
     private RuntimeSnapshot CurrentSnapshot()
     {
         var s = Volatile.Read(ref snapshot); var a = Volatile.Read(ref admins);
-        return s with { AdminUserHashes = a.Hashes, AdminStamp = a.At, TooManyUsers = s.TooManyUsers || a.TooManyUsers, ErrorCode = s.ErrorCode == "none" ? a.ErrorCode : s.ErrorCode };
+        return relayHealth.Apply(s with { AdminUserHashes = a.Hashes, AdminStamp = a.At, TooManyUsers = s.TooManyUsers || a.TooManyUsers, ErrorCode = s.ErrorCode == "none" ? a.ErrorCode : s.ErrorCode });
     }
     internal RuntimeSnapshot Snapshot => CurrentSnapshot();
     internal Task DiagnosticsStopped => diagnostics.Completion;
@@ -80,6 +86,7 @@ public sealed class NotificationService : BackgroundService
         utcAnchor = new(this.timeProvider.GetUtcNow().ToUnixTimeSeconds(), Mono);
         snapshot = new() { ProgressStamp = Mono };
         lanes = new(compat, Identity.ServerKey(host.SystemId), this.timeProvider, tasks);
+        relayHealth = new(this.timeProvider);
         limiter = new(this.timeProvider); diagnostics = new(statePaths, this.timeProvider);
         channel = Channel.CreateBounded<Signal>(new BoundedChannelOptions(State.Capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest }, lost =>
         { CompleteSignal(lost); Interlocked.Increment(ref channelDropped); UncoverLibraries(); });
@@ -264,6 +271,7 @@ public sealed class NotificationService : BackgroundService
                     var report = bindings.Skip(offset).Take(32).ToArray();
                     byte[] body = Heartbeat.Encode(host.SystemId, s with { ErrorCode = lanes.Stalled ? "jellyfinStalled" : lanes.Stuck ? "libraryStalled" : s.ErrorCode }, timeProvider, lanes.Stuck, report);
                     var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), config.Secret, "heartbeat", body, [], ct);
+                    RecordExchange(hash, "heartbeat", result);
                     if (result.Success) { offset = bindings.Length == 0 ? 0 : (offset + report.Length) % bindings.Length; Interlocked.Exchange(ref reportedDroppedTotal, s.DroppedTotal); }
                     else limiter.Backoff(result.RetryAfter ?? TimeSpan.FromMinutes(5));
                 }
@@ -557,6 +565,7 @@ public sealed class NotificationService : BackgroundService
                     foreach (var b in report) bindingReportOrder[ReportKey(b)] = ++reportOrder;
                     long reportStarted = Mono;
                     var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), credentials[bindingGroup.Key], "bindings", body, [], ct);
+                    RecordExchange(bindingGroup.Key, "bindings", result);
                     // Network waiting consumes the HTTP deadline, not the loop's bounded processing budget.
                     slice += Mono - reportStarted;
                     if (result.Success && result.CurrentRegistrations is { } roster)
@@ -652,10 +661,11 @@ public sealed class NotificationService : BackgroundService
                                 eventSentAt.Enqueue(Mono);
                                 batchStarted.Remove(group.Key);
                                 var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), credentials[group.Key], "events", batch.Body, batch.Events.Select(n => n.EventId), ct);
+                                RecordExchange(group.Key, "events", result);
                                 if (result.Success)
-                                { engine.Acknowledge(result.Accepted, Now); SetError("none"); schedule.Attempts = 0; schedule.Delay(timeProvider, TimeSpan.FromSeconds(result.Accepted.Count == batch.Events.Length ? 0 : 30)); }
+                                { engine.Acknowledge(result.Accepted, Now); schedule.Attempts = 0; schedule.Delay(timeProvider, TimeSpan.FromSeconds(result.Accepted.Count == batch.Events.Length ? 0 : 30)); }
                                 else
-                                { SetError(result.ErrorCode); schedule.Delay(timeProvider, ProbeDelay(result, ++schedule.Attempts)); }
+                                { schedule.Delay(timeProvider, ProbeDelay(result, ++schedule.Attempts)); }
                             }
                         }
                         catch (LibraryPendingException) { }
