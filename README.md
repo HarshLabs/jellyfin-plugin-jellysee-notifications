@@ -145,11 +145,19 @@ One monotonic limiter caps all attempts at twelve/hour across worker sessions.
 The first heartbeat waits up to thirty seconds for storage. If the admin lookup
 fails, the last verified set expires thirty minutes after verification.
 
-Local health fails after two consecutive credential rejections, fifteen minutes
-without successful relay contact despite attempts, five minutes of failed
-roster or item evaluation, or more than twenty minutes waiting on an addition.
-Sustained evaluation and roster failures also set `requiredCallStuck`. A refresh
-of covered libraries does not count as lost coverage. During initial indexing,
+Two consecutive credential rejections fail local health immediately. Other
+relay failures require both two consecutive failed exchanges and fifteen
+minutes since the last success (or the first failure if none has succeeded).
+A successful exchange on any route resets the streak for the current setup.
+
+Ten minutes of failed roster lookups, item reads or audience evaluations
+fail local health and set `requiredCallStuck`. Each kind has its own timer.
+A successful evaluation clears its timer even for a different title.
+An unevaluated or failing addition also fails local health after twenty
+minutes, while it can still alert. A deliberate wait for a possible move
+or a successfully evaluated empty audience does not count as a failure.
+
+A refresh of covered libraries does not count as lost coverage. During initial indexing,
 new progress resets the thirty-minute coverage timer.
 Individual alerts expire thirty minutes after observation for every audience.
 
