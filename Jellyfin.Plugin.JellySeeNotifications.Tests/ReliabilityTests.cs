@@ -19,7 +19,7 @@ using static Jellyfin.Plugin.JellySeeNotifications.Tests.ProtocolTests;
 
 namespace Jellyfin.Plugin.JellySeeNotifications.Tests;
 
-public sealed class ReliabilityTests
+public sealed partial class ReliabilityTests
 {
     private const string Setup = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private const string UserHash = "1234567890abcdef";
@@ -2302,6 +2302,8 @@ public sealed class ReliabilityTests
         internal Library[] Libraries = [];
         internal volatile string? Failure;
         internal bool FailInventory;
+        internal int Polls;
+        internal readonly ConcurrentQueue<string> Queries = new();
         internal string? Digest;
         internal string[] DescribeFolders = [Id(8)];
         internal IReadOnlyList<Guid>? CensusIds;
@@ -2324,9 +2326,9 @@ public sealed class ReliabilityTests
         internal bool AudienceAllowed = true;
         internal int AudienceCalls;
         public string[] Audience(BaseItem? item, string[] folders, string serverKey) { if (Failure == "audience" && item?.Id.ToString("N") == Id(2)) throw new IOException(); Interlocked.Increment(ref AudienceCalls); return AudienceAllowed ? [UserHash] : []; }
-        public Library[] Inventory() => FailInventory ? throw new IOException("private-library-path") : Libraries;
+        public Library[] Inventory() { Interlocked.Increment(ref Polls); return FailInventory ? throw new IOException("private-library-path") : Libraries; }
         public InventoryView ReadInventory() => new(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
-        public IReadOnlyList<Guid> Ids(string libraryId) { if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
+        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
     }
     private sealed class RecordingLog : ILogger<NotificationService>
     {

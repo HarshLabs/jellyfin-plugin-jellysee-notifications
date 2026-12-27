@@ -486,7 +486,7 @@ public sealed class NotificationService : BackgroundService
                         inventoryAt = Mono;
                     }
                     catch (LibraryPendingException) { }
-                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
+                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { emptyPolls = 0; inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
                 }
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
                 if (scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)

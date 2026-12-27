@@ -125,7 +125,7 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         if (Get(libraryId) is not CollectionFolder folder) throw new IOException("Library is not resolved");
         // GetItemIds bypasses GetItemsResult's ParentId -> ancestor conversion on both ABIs.
         // Match LibraryManager.GetTopParentIdsForQuery(CollectionFolder) explicitly.
-        if (folder.PhysicalFolderIds.Length == 0) return [];
+        if (folder.PhysicalFolderIds.Length == 0) throw new IOException("Physical folders are not resolved");
         return library.GetItemIds(new InternalItemsQuery
         {
             TopParentIds = folder.PhysicalFolderIds, Recursive = true, IncludeItemTypes = Kinds,
