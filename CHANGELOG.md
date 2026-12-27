@@ -6,14 +6,14 @@
   that lists users, so 1.1.1 loaded there, sent nothing and still reported
   healthy.
 - Load on Jellyfin 10.11.0 to 10.11.7, where 1.1.1 was marked NotSupported.
-- Report healthy only while alerts can be sent. Failing user or access
-  lookups, a rejected setup password, lost relay contact, an invalid relay
-  address and an addition that is overdue by twenty minutes now show.
+- Local health now flags persistent user or access lookup failures, two
+  consecutive setup password rejections, lost relay contact, an invalid
+  relay address and additions still awaiting evaluation after twenty minutes.
 - Warn administrators when lookups keep failing, Jellyfin hangs or relay
   contact is lost. The last verified administrator list is kept for up to an
   hour, so the warning still has recipients.
-- Do not count one damaged title, one missed contact or a long first indexing
-  that is progressing as an outage.
+- Do not count a single title whose alert cannot be evaluated, one missed
+  contact or a first indexing pass that keeps making progress as an outage.
 - Keep sending during large imports. Titles waiting together share one user
   lookup, and finished item reads no longer block it.
 - Jellyfin 10.11 uses 1.1.2.0; Jellyfin 12 uses 1.1.2.1.
