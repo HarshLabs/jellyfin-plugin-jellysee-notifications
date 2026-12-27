@@ -190,7 +190,8 @@ public sealed class Journal : IDisposable
         }
         using var log = source.Read("journal.ndjson");
         if (log is null) { if (source == files) writer = files.Rewrite("journal.ndjson", null, 0); return; }
-        long good = 0;
+        long good = 0, covered = 0, snapshotSeq = State.Seq;
+        (long Offset, long Seq)? redundant = null;
         try
         {
             byte[]? line;
@@ -202,10 +203,15 @@ public sealed class Journal : IDisposable
                 if (entry.Seq > State.Seq)
                 {
                     if (entry.Seq != State.Seq + 1 || entry.Changes.Length > 256) throw new InvalidDataException("Sequence gap");
-                    // Validate all changes against a bounded copy of the affected state before committing.
+                    // A crash before snapshot replacement may leave a repeated
+                    // suffix. Reclaim only trailing transactions that were
+                    // exact no-ops, after validating them normally.
+                    if (entry.Changes.All(ReassertsExistingRow)) redundant ??= (good, State.Seq);
+                    else redundant = null;
                     State.Transaction(entry.Changes);
                     State.Seq = entry.Seq;
                 }
+                else if (State.Seq == snapshotSeq) covered = log.Position;
                 good = log.Position;
             }
         }
@@ -219,7 +225,15 @@ public sealed class Journal : IDisposable
         if (source != files) return;
         // Recovery and future appends use a fresh exclusive inode. Existing hard
         // links cannot turn a replay-tail repair into an outside-file truncation.
-        writer = files.Rewrite("journal.ndjson", log, good, closeInput: true);
+        if (redundant is { } suffix) (good, State.Seq) = suffix;
+        writer = files.Rewrite("journal.ndjson", log, good - covered, closeInput: true, offset: covered);
+    }
+
+    private bool ReassertsExistingRow(Change c)
+    {
+        if (c.RecoveryItem is { } item) return State.RecoveryItems.GetValueOrDefault(item.Key) == item;
+        return c.Library is { } lib && State.Libraries.TryGetValue(lib.DirectoryKey, out var old) &&
+            old with { Locations = lib.Locations } == lib && old.Locations.SequenceEqual(lib.Locations);
     }
     public void Commit(params Change[] changes)
     {
@@ -230,9 +244,9 @@ public sealed class Journal : IDisposable
     {
         if (changes.Length is 0 or > 256) throw new InvalidDataException("Transaction cap");
         State.Transaction(changes, dryRun: true);
+        if (writer!.Length + MaxRecord + 1 > MaxFile / 2) CompactCore();
         long seq = checked(State.Seq + 1);
         byte[] bytes = Encode(new Entry(seq, changes));
-        if (writer!.Length + bytes.Length + 1 > MaxFile / 2) CompactCore();
         files.Verify("journal.ndjson", writer!);
         WriteLine(writer!, bytes); writer!.Flush(true);
         State.Transaction(changes);
@@ -249,20 +263,35 @@ public sealed class Journal : IDisposable
         io.AllowTransfer(Math.Min(MaxFile, files.Length("snapshot.bin")) + (writer?.Length ?? 0));
         State.ValidateInvariants();
         var temp = files.Create("snapshot.tmp");
+        var overflow = new List<Change>();
+        var tail = new List<byte[]>();
+        long next = State.Seq;
         try
         {
             using var output = temp.Stream;
             WriteLine(output, Encode(new Header(State.Seq, 3)));
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); long count = 0;
-            foreach (var record in State.Snapshot())
+            // Write notices last. The v6 reader counts the outbox after every
+            // row. Reserve their exact size before packing recovery evidence.
+            // Handoff samples access again. At=0 forces the old reader to
+            // refresh a discarded cached audience too.
+            var notices = State.Notices.Values.ToDictionary(n => n.EventId, n => Encode(new Entry(State.Seq,
+                [new() { Kind = "notice", Notice = n.Audience.Length == 0 ? n : n with { Audience = [], At = 0 } }])));
+            long reserved = 41 + notices.Values.Sum(bytes => 5L + bytes.Length);
+            foreach (var c in State.Snapshot())
             {
                 io.Token.ThrowIfCancellationRequested();
-                // Handoff always samples access again. Mark discarded samples
-                // stale for the 1.1.1 reader, which otherwise trusts a recent At.
-                var c = record.Notice is { Audience.Length: > 0 } notice
-                    ? record with { Notice = notice with { Audience = [], At = 0 } } : record;
                 byte kind = c.Kind == "title" ? (byte)1 : c.Kind == "remove" && c.Tombstone!.UnannouncedAdd is null ? (byte)2 : c.Kind == "life" ? (byte)3 : (byte)0;
-                byte[] bytes = kind == 1 ? CompactCodec.Encode(c.Title!) : kind == 2 ? CompactCodec.Encode(c.Tombstone!) : kind == 3 ? CompactCodec.Encode(c.Lifecycle!) : Encode(new Entry(State.Seq, [c]));
+                byte[] bytes = kind == 1 ? CompactCodec.Encode(c.Title!) : kind == 2 ? CompactCodec.Encode(c.Tombstone!) : kind == 3 ? CompactCodec.Encode(c.Lifecycle!) : c.Notice != null ? notices[c.Notice.EventId] : Encode(new Entry(State.Seq, [c]));
+                // Both are keyed replacements. The last 96 MiB of the log
+                // can hold 200,000 packed recovery rows (352 bytes each)
+                // plus the 28 MiB library budget, with room for an append.
+                if (c.Kind is "library" or "recoveryItem" && output.Position + 5 + bytes.Length + reserved > MaxFile)
+                {
+                    if (c.Kind == "library") tail.Add(Encode(new Entry(checked(++next), [c])));
+                    else overflow.Add(c);
+                    continue;
+                }
                 output.WriteByte(kind); digest.AppendData([kind]);
                 if (kind == 0)
                 {
@@ -275,6 +304,24 @@ public sealed class Journal : IDisposable
             output.WriteByte(4);
             byte[] footer = new byte[40]; BinaryPrimitives.WriteInt64LittleEndian(footer.AsSpan(0, 8), count);
             digest.GetHashAndReset().CopyTo(footer, 8); output.Write(footer);
+            // Publish the suffix twice. Before snapshot replacement it just
+            // reasserts existing keys. After replacement it supplies the rows
+            // that didn't fit. Either snapshot therefore works with this log.
+            foreach (var group in overflow.Chunk(200))
+            {
+                io.Token.ThrowIfCancellationRequested();
+                tail.Add(Encode(new Entry(checked(++next), group)));
+            }
+            if (tail.Count != 0)
+            {
+                long length = tail.Sum(line => line.Length + 1L);
+                if (length > MaxFile / 2 || length + (writer?.Length ?? 0) > MaxFile)
+                    throw new InvalidDataException("Journal cap");
+                writer ??= files.Rewrite("journal.ndjson", null, 0);
+                files.Verify("journal.ndjson", writer);
+                foreach (var line in tail) WriteLine(writer, line);
+                writer.Flush(true);
+            }
             files.Replace(temp.Name, output, "snapshot.bin");
         }
         finally
@@ -286,7 +333,16 @@ public sealed class Journal : IDisposable
         // sharing. The flushed snapshot is already durable before closing the
         // old journal; failure now is recovered by replay on a fresh worker.
         writer?.Dispose();
-        writer = files.Rewrite("journal.ndjson", null, 0); operations = 0;
+        var log = files.Create("journal.ndjson.tmp");
+        try
+        {
+            foreach (var line in tail) WriteLine(log.Stream, line);
+            files.Replace(log.Name, log.Stream, "journal.ndjson");
+            writer = log.Stream;
+            State.Seq = next;
+            operations = 0;
+        }
+        catch { log.Stream.Dispose(); files.Discard(log.Name); throw; }
     }
     internal bool CanRestart => io.CanRestart;
     public void Dispose() => io.Dispose();

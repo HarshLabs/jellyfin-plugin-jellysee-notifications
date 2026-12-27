@@ -128,14 +128,14 @@ internal sealed class StateDirectory : IDisposable
             throw new StateReplacementException(ex);
         }
     }
-    internal FileStream Rewrite(string target, FileStream? input, long length, bool closeInput = false)
+    internal FileStream Rewrite(string target, FileStream? input, long length, bool closeInput = false, long offset = 0)
     {
         var temp = Create(target + ".tmp");
         try
         {
             if (input is not null)
             {
-                input.Position = 0; byte[] buffer = new byte[64 * 1024];
+                input.Position = offset; byte[] buffer = new byte[64 * 1024];
                 while (length > 0)
                 {
                     ct.ThrowIfCancellationRequested();

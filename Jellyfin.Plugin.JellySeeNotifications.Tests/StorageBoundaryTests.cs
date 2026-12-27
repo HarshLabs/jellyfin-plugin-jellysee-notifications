@@ -1,13 +1,4 @@
-using System.Net;
-using System.Text.Json;
-using Jellyfin.Data;
-using Jellyfin.Data.Events;
-using Jellyfin.Database.Implementations.Enums;
-using User = Jellyfin.Database.Implementations.Entities.User;
 using Jellyfin.Plugin.JellySeeNotifications.Core;
-using MediaBrowser.Controller;
-using MediaBrowser.Controller.Entities;
-using MediaBrowser.Controller.Library;
 using Xunit;
 using static Jellyfin.Plugin.JellySeeNotifications.Tests.ProtocolTests;
 
@@ -37,6 +28,78 @@ public sealed partial class ReliabilityTests
         using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromMilliseconds(100));
         Assert.Equal(50000, reopened.State.Index.Count);
         reopened.Compact();
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void InterruptedCompactionReclaimsRepeatedSuffix(bool snapshotPublished)
+    {
+        using var temp = new TempDirectory();
+        var row = new Change { Kind = "recoveryItem", RecoveryItem = new(Id(1), Id(2), Setup, Id(3)) };
+        string log = Path.Combine(temp.Path, "journal.ndjson");
+        using (var journal = new Journal(temp.Path))
+        {
+            if (!snapshotPublished) journal.Commit(row);
+            journal.Commit(new Change { Kind = "health", Health = new(99) });
+        }
+        byte[] prefix = File.ReadAllBytes(log);
+        if (snapshotPublished)
+        {
+            using var journal = new Journal(temp.Path);
+            journal.Compact();
+        }
+        using (var journal = new Journal(temp.Path)) journal.Commit(row);
+        if (snapshotPublished) File.WriteAllBytes(log, [..prefix, ..File.ReadAllBytes(log)]);
+        using var reopened = new Journal(temp.Path);
+        Assert.Single(reopened.State.RecoveryItems);
+        Assert.Equal(99, reopened.State.Health.Dropped);
+        Assert.Equal(snapshotPublished ? 1 : 2, File.ReadAllLines(log).Length);
+    }
+
+    [Fact] public async Task InventoryCannotConsumeTheJournalDrainReserve()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var roots = Enumerable.Range(1, 1024).Select(i => Identity.Hash(Id(i))).ToArray();
+        var fake = new CompatFake
+        {
+            Libraries = Enumerable.Range(1, 2000).Select(i => new Library(Identity.Hash(Id(i)), Id(i), roots, true, false)).ToArray()
+        };
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => fake.Polls != 0);
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "inventoryIncomplete" ||
+                new FileInfo(Path.Combine(temp.Path, "v6", "journal.ndjson")).Length > 1000000);
+            Assert.Equal("inventoryIncomplete", h.Service.Snapshot.ErrorCode);
+            Assert.Empty(h.Service.CoveredLibraries);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public void CombinedRecoveryAndOriginalObligationsRemainReplayable()
+    {
+        using var temp = new TempDirectory();
+        using (var journal = new Journal(temp.Path, Path.GetDirectoryName(temp.Path), default, TimeSpan.FromSeconds(60)))
+        {
+            FillRecovery(journal, State.IndexCapacity);
+            for (int i = 1; i <= State.IndexCapacity; i++)
+            {
+                string id = Id(i + 500000);
+                journal.State.Lifecycles.Add(id, 1);
+                journal.State.Tombstones.Add(id, new(id, 1, 1001, 1, new(Id(i), 1000, Setup)));
+            }
+            journal.Compact();
+            Assert.InRange(new FileInfo(Path.Combine(temp.Path, "journal.ndjson")).Length, 1L, Journal.MaxFile / 2);
+            journal.Commit(new Change { Kind = "notice", Notice = Event(1) });
+            journal.Compact();
+            journal.Commit(new Change { Kind = "retire", Key = Id(1) });
+        }
+        using var resumed = new Journal(temp.Path);
+        Assert.False(resumed.RecoveredCorruption);
+        Assert.Equal(State.IndexCapacity, resumed.State.Tombstones.Count);
+        Assert.Equal(State.IndexCapacity, resumed.State.RecoveryItems.Count);
+        Assert.Equal(State.IndexCapacity, resumed.State.Index.Count);
+        Assert.Empty(resumed.State.Notices);
     }
 
     [Fact] public void FullOutboxAndLargeRecoveryCompactAndDrain()

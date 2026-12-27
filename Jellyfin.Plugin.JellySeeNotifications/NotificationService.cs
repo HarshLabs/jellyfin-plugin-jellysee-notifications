@@ -1174,7 +1174,10 @@ public sealed class NotificationService : BackgroundService
                 } },
                 new() { Kind = "remove", Tombstone = new(removed.Id, journal.State.Seq + 1, now, engine.Life(removed.Id) + 1) });
         }
-        foreach (var current in poll.Current)
+        // Apply shrinking inventories first so intermediate commits also
+        // stay inside the serialized library budget.
+        foreach (var current in poll.Current.OrderBy(l => l.Locations.Length -
+            (journal.State.Libraries.GetValueOrDefault(l.DirectoryKey)?.Locations.Length ?? 0)))
         {
             var old = journal.State.Libraries.GetValueOrDefault(current.DirectoryKey) ??
                 journal.State.Libraries.Values.FirstOrDefault(l => !poll.Current.Any(n => n.DirectoryKey == l.DirectoryKey) && l.Locations.Length != 0 && l.Locations.SequenceEqual(current.Locations));

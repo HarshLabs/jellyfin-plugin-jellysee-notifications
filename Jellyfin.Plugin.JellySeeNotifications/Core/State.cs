@@ -100,7 +100,18 @@ public sealed class State
             if (allNotices is null) Restore(Notices, ns);
             else { Notices.Clear(); foreach (var pair in allNotices) Notices.Add(pair.Key, pair.Value); }
         }
-        try { foreach (var c in changes) { ApplyCore(c); ValidateInvariants(); } ValidateInvariants(); }
+        try
+        {
+            foreach (var c in changes)
+            {
+                ApplyCore(c);
+                // Recovery rows change only this count. Recounting every
+                // notice and proof for every row can time out a large replay.
+                if (c.Kind != "recoveryItem") ValidateInvariants();
+                else if (RecoveryItems.Count > IndexCapacity) throw new InvalidDataException("Recovery cap");
+            }
+            ValidateInvariants();
+        }
         catch { Restore(Coverages, proofs); RestoreRecovery(); RestoreNotices(); Restore(Index, ts); Restore(Tombstones, ds); Restore(Additions, adds); Restore(Libraries, libs); Health = health; RestoreLives(); throw; }
         if (dryRun) { Restore(Coverages, proofs); RestoreRecovery(); RestoreNotices(); Restore(Index, ts); Restore(Tombstones, ds); Restore(Additions, adds); Restore(Libraries, libs); Health = health; RestoreLives(); }
         else foreach (var (id, oldTitle) in ts)
@@ -295,13 +306,13 @@ public sealed class State
         yield return new() { Kind = "health", Health = Health };
         foreach (var b in Bindings.Values) yield return new() { Kind = "binding", Binding = b };
         foreach (var r in Recoveries.Values) yield return new() { Kind = "recovery", Recovery = r };
-        foreach (var r in RecoveryItems.Values) yield return new() { Kind = "recoveryItem", RecoveryItem = r };
         foreach (var life in Lifecycles) yield return new() { Kind = "life", Lifecycle = new(life.Key, life.Value) };
         foreach (var t in Tombstones.Values) yield return new() { Kind = "remove", Tombstone = t };
         foreach (var t in Index.Values) yield return new() { Kind = "title", Title = t };
-        foreach (var n in Notices.Values) yield return new() { Kind = "notice", Notice = n };
         foreach (var a in Additions.Values) yield return new() { Kind = "addition", Addition = a };
         foreach (var l in Libraries.Values) yield return new() { Kind = "library", Library = l };
+        foreach (var r in RecoveryItems.Values) yield return new() { Kind = "recoveryItem", RecoveryItem = r };
+        foreach (var n in Notices.Values) yield return new() { Kind = "notice", Notice = n };
     }
 }
 
@@ -327,6 +338,11 @@ public static class InventoryRules
 {
     public static InventoryResult Evaluate(IReadOnlyCollection<Library> previous, Library[] current, bool strictComplete, int emptyPolls)
     {
+        // Leave room for a complete v6 recovery suffix even if every
+        // tombstone retains an original addition. Each library envelope
+        // costs at most 512 bytes plus 69 per escaped location hash.
+        if (current.Sum(l => 512L + 69L * l.Locations.Length) > 28L * 1024 * 1024)
+            return new(false, 0, [], []);
         if (!strictComplete || current.Select(l => l.DirectoryKey).Distinct().Count() != current.Length || current.Select(l => l.Id).Distinct().Count() != current.Length)
             return new(false, 0, [], []);
         if (current.Length == 0 && previous.Count != 0 && emptyPolls == 0) return new(false, 1, [], []);
