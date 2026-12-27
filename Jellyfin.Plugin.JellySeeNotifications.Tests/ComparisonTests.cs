@@ -280,7 +280,7 @@ public sealed partial class ReliabilityTests
             Assert.Equal(300, fake.Reads.Count);
         }
         finally { await h.Service.StopAsync(default); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Equal(300, j.State.Index.Count);
         Assert.InRange(j.State.Seq, 1, 12);
         Assert.InRange(clock.GetTimestamp() / clock.TimestampFrequency, 0, 80);
@@ -309,7 +309,7 @@ public sealed partial class ReliabilityTests
             Assert.Equal(24, fake.Reads.Count(id => id != Id(25)));
         }
         finally { release.Set(); await h.Service.StopAsync(default); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.All(j.State.Index.Values.Where(i => i.Id != Id(25)), item => Assert.Equal(fake.Digest, item.ProviderDigest));
     }
 
@@ -364,7 +364,7 @@ public sealed partial class ReliabilityTests
             Assert.Empty(SentEvents(h));
         }
         finally { await h.Service.StopAsync(default); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Empty(j.State.RecoveryItems);
     }
 
@@ -425,7 +425,7 @@ public sealed partial class ReliabilityTests
         Seed(temp.Path, now);
         // Restore a saturated pending queue while the roster is unavailable.
         // The oldest admission has not reached the index.
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
         {
             for (int i = 1; i <= State.Capacity; i++)
             {
@@ -456,7 +456,7 @@ public sealed partial class ReliabilityTests
             await Pump(clock, () => fake.Queries.Count >= 3 && h.Service.Snapshot.DroppedTotal >= 2 && h.Service.CoveredLibraries.Contains(Id(8)));
         }
         finally { release.Set(); await h.Service.StopAsync(default); }
-        using var restored = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var restored = OpenAfterStop(temp.Path);
         Assert.Equal("recovery", Assert.Single(restored.State.Notices.Values, n => n.Id == Id(2)).Origin);
     }
 
@@ -504,7 +504,7 @@ public sealed partial class ReliabilityTests
             await Tick(clock);
         }
         finally { release.Set(); await h.Service.StopAsync(default); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Empty(j.State.RecoveryItems);
     }
 
@@ -733,7 +733,7 @@ public sealed partial class ReliabilityTests
             Assert.Equal(new[] { Id(2), Id(5) }, SentEvents(h).Select(e => e.GetProperty("id").GetString()));
         }
         finally { await h.Service.StopAsync(default); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Empty(j.State.RecoveryItems);
     }
 }

@@ -27,7 +27,7 @@ public sealed partial class ReliabilityTests
             await AdvanceTo(clock, h, clock.GetTimestamp(), 670);
         }
         finally { await h.Service.StopAsync(default); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.True(j.State.Tombstones.ContainsKey(Id(2)));
         Assert.Equal("outbox", Assert.Single(j.State.Notices.Values, n => n.Op == "rm").Stage);
         var add = j.State.Notices[Id(100)];

@@ -110,7 +110,7 @@ public sealed partial class ReliabilityTests
         using var temp = new TempDirectory(); var clock = new Clock();
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
         Seed(temp.Path, now);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
             j.Commit(Enumerable.Range(1, 50).Select(i => new Change { Kind = "notice",
                 Notice = Event(100 + i) with { Op = "rm", Folders = [Id(8)], QueuedAt = now - 1300,
                     At = now - 1300, Audience = [UserHash], SetupHash = Identity.Hash("fixture") } }).ToArray());

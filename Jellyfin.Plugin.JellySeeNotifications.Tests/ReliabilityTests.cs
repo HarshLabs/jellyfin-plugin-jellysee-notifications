@@ -569,7 +569,7 @@ public sealed partial class ReliabilityTests
         string fixture = Path.Combine(AppContext.BaseDirectory, "Fixtures", "legacy-1.0.1-" + layout);
         foreach (string file in Directory.EnumerateFiles(fixture)) File.Copy(file, Path.Combine(temp.Path, Path.GetFileName(file)));
         var original = Directory.EnumerateFiles(temp.Path).ToDictionary(file => Path.GetFileName(file)!, File.ReadAllBytes);
-        using (var upgraded = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var upgraded = OpenAfterStop(temp.Path))
         {
             Assert.False(upgraded.RecoveredCorruption); var n = Assert.Single(upgraded.State.Notices.Values);
             Assert.Equal("recovery", n.Origin); Assert.Equal(n.QueuedAt, n.FirstSeenAt); Assert.Single(upgraded.State.Index);
@@ -578,7 +578,7 @@ public sealed partial class ReliabilityTests
         foreach (var file in original) Assert.Equal(file.Value, File.ReadAllBytes(Path.Combine(temp.Path, file.Key!)));
         using (var downgrade = new Journal(temp.Path))
         { Assert.False(downgrade.RecoveredCorruption); Assert.Single(downgrade.State.Notices); Assert.Single(downgrade.State.Index); Assert.Equal(7, downgrade.State.Health.Dropped); }
-        using var reupgrade = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var reupgrade = OpenAfterStop(temp.Path);
         Assert.False(reupgrade.RecoveredCorruption); Assert.Equal(42, reupgrade.State.Health.Dropped);
     }
 
@@ -1566,7 +1566,7 @@ public sealed partial class ReliabilityTests
             Assert.Equal("not", h.Service.Health().Health); Assert.Equal(Identity.Hash("rotated"), h.Service.Health().SetupId);
             await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
         }
-        using var reopened = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(1), versioned: true); Assert.Single(reopened.State.Bindings);
+        using var reopened = OpenAfterStop(temp.Path); Assert.Single(reopened.State.Bindings);
     }
 
     [Fact] public async Task EndpointsRequireSignedInSessionAndDiagnosticsRequiresElevation()
@@ -1772,7 +1772,7 @@ public sealed partial class ReliabilityTests
         using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
         long now = clock.GetUtcNow().ToUnixTimeSeconds(); Seed(temp.Path, now, outbox: true);
         string setup = Identity.Hash("fixture");
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
             for (int i = 0; i < State.CoverageFolderCapacity / 2000; i++)
             {
                 string[] folders = Enumerable.Range(i * 2000 + 1, 2000).Select(Id).ToArray();
@@ -1799,7 +1799,7 @@ public sealed partial class ReliabilityTests
             }
             finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
         }
-        using var resumed = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var resumed = OpenAfterStop(temp.Path);
         Assert.Equal("pendingAdd", resumed.State.Notices[Id(100)].Stage);
         var pendingRemoval = Assert.Single(resumed.State.Notices.Values, n => n.Op == "rm"); Assert.Equal("pendingRemove", pendingRemoval.Stage);
         var model = new Model(); model.Add(1); var engine = new Engine(resumed, model, "key");
@@ -1830,7 +1830,7 @@ public sealed partial class ReliabilityTests
                 {
                     // Stop while the metadata call is still pending: only journaled work survives.
                     await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
-                    using var saved = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+                    using var saved = OpenAfterStop(temp.Path);
                     var pending = Assert.Single(saved.State.Notices.Values, n => n.Id == Id(2));
                     Assert.Equal("pendingAdd", pending.Stage); Assert.Equal("live", pending.Origin);
                     Assert.Equal(receivedAt, pending.FirstSeenAt); originalId = pending.EventId;
@@ -2021,7 +2021,7 @@ public sealed partial class ReliabilityTests
             try { await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp() && !h.Service.Snapshot.StorageUnavailable && h.Service.Snapshot.StateBytes > 0); }
             finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
         }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Single(j.State.Recoveries); Assert.Contains(Identity.Hash(config.Secret), j.State.Recoveries.Keys);
     }
 
@@ -2109,7 +2109,7 @@ public sealed partial class ReliabilityTests
             clock.Jump(TimeSpan.FromSeconds(seconds)); clock.Advance(TimeSpan.FromSeconds(1));
             await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
             await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
-            using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+            using var j = OpenAfterStop(temp.Path);
             var original = j.State.Notices[Id(100)]; Assert.True(original.Folded || original.EnqueuedSeq <= j.State.Health.QuietThroughSeq); Assert.Equal(first, original.FirstSeenAt); Assert.Equal("live", original.Origin); Assert.False(Rules.Audible(original, clock.GetUtcNow().ToUnixTimeSeconds()));
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
@@ -2143,7 +2143,7 @@ public sealed partial class ReliabilityTests
         await h.Service.StartAsync(default);
         try { await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8))); }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
-        using var restored = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var restored = OpenAfterStop(temp.Path);
         Assert.All(restored.State.Index.Values, t => Assert.Equal(new[] { Id(9) }, t.Folders));
     }
 
@@ -2248,7 +2248,7 @@ public sealed partial class ReliabilityTests
             clock.Advance(TimeSpan.FromSeconds(1)); await Pump(clock, () => h.Service.Snapshot.SetupHash == Identity.Hash("rotated") && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Contains(j.State.Bindings.Values, b => b.SetupHash == Identity.Hash("fixture")); Assert.Contains(Identity.Hash("fixture"), j.State.Recoveries.Keys);
     }
 
@@ -2388,7 +2388,7 @@ public sealed partial class ReliabilityTests
         using var temp = new TempDirectory(); var clock = new Clock(); long now = clock.GetUtcNow().ToUnixTimeSeconds();
         string setup = Identity.Hash("fixture"), attacker = "bbbbbbbbbbbbbbbb";
         Seed(temp.Path, now);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
         {
             for (int i = 0; i < (atCapacity ? 499 : 64); i++) j.Commit(new Change { Kind = "binding", Binding = new(Id(1000 + i), "victim", attacker, setup, now, j.State.Seq + 1) });
             j.Commit(new Change { Kind = "binding", Binding = new(Id(999), "victim", UserHash, setup, now, j.State.Seq + 1) });
@@ -2517,7 +2517,7 @@ public sealed partial class ReliabilityTests
             }
             finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
         }
-        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var j = OpenAfterStop(temp.Path);
         Assert.Equal(65, j.State.Bindings.Count);
         var model = new Model(); model.Add(1);
         long now = clock.GetUtcNow().ToUnixTimeSeconds(); var engine = new Engine(j, model, Identity.ServerKey("fixture"));
@@ -2595,7 +2595,7 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock(); long now = clock.GetUtcNow().ToUnixTimeSeconds();
         string setup = Identity.Hash("fixture"); Seed(temp.Path, now, binding: true);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
         {
             j.Commit(new Change { Kind = "binding", Binding = new(Id(1000), "profile", UserHash, setup, now, j.State.Seq + 1) });
             var e = new Engine(j, new Model(), Identity.ServerKey("fixture")); var recovery = e.BeginRecovery(setup, now - 301);
@@ -2639,7 +2639,7 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock(); long now = clock.GetUtcNow().ToUnixTimeSeconds();
         string setup = Identity.Hash("fixture"); Seed(temp.Path, now, binding: true);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
         {
             var engine = new Engine(j, new Model(), Identity.ServerKey("fixture"));
             var recovery = engine.BeginRecovery(setup, now - 601);
@@ -2735,6 +2735,17 @@ public sealed partial class ReliabilityTests
         while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); await Task.Delay(5); }
     }
     internal static async Task Poll(Action action) => await Until(() => { try { action(); return true; } catch (LibraryPendingException) { return false; } });
+    // Stopping never waits for the storage thread, so its files can still be open
+    // for a moment. The service retries; a test that reads them has to do the same.
+    internal static Journal OpenAfterStop(string path)
+    {
+        var until = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            try { return new Journal(path, Path.GetDirectoryName(path)!, default, TimeSpan.FromSeconds(10), versioned: true); }
+            catch (IOException) when (DateTime.UtcNow < until) { Thread.Sleep(20); }
+        }
+    }
     internal static async Task Pump(Clock clock, Func<bool> predicate)
     {
         // Only bounds a real hang. Hundreds of reads at about ten milliseconds a

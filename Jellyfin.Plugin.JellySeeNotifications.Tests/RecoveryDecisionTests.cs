@@ -13,7 +13,7 @@ public sealed partial class ReliabilityTests
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
         Seed(temp.Path, now, binding: true);
         string setup = Identity.Hash("fixture");
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
             j.Commit(new Change { Kind = "recovery", Recovery = new(Id(5), setup, now, true, Complete: true) },
                 new() { Kind = "recoveryItem", RecoveryItem = new(Id(2), Id(5), setup) });
         var fake = new CompatFake { Libraries = [FixtureLibrary(0)], Failure = "audience", CensusIds = [Guid.Parse(Id(1))] };
@@ -39,7 +39,7 @@ public sealed partial class ReliabilityTests
         Seed(temp.Path, now, binding: true);
         string setup = Identity.Hash("fixture");
         var fake = new CompatFake { Libraries = [FixtureLibrary(0)], AudienceAllowed = false, CensusIds = [Guid.Parse(Id(1))] };
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = OpenAfterStop(temp.Path))
         {
             j.Commit(new Change { Kind = "binding", Binding = new(Id(998), "second", UserHash, setup) },
                 new() { Kind = "recovery", Recovery = new(Id(5), setup, now, true, Complete: true) });
