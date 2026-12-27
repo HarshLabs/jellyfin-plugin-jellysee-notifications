@@ -35,14 +35,13 @@ public interface IJellyfinCompat
 public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, IServerApplicationPaths paths) : IJellyfinCompat
 {
     private static readonly BaseItemKind[] Kinds = Wire.Types.Select(Enum.Parse<BaseItemKind>).ToArray();
-    private IEnumerable<User> AllUsers()
-    {
-#if JELLYFIN_12
-        return users.GetUsers();
-#else
-        return users.Users;
-#endif
-    }
+    // The same net9 binary runs on either side of the 10.11.9 interface change.
+    private static readonly Lazy<Func<IUserManager, IEnumerable<User>>> Enumerate = new(() =>
+        (typeof(IUserManager).GetProperty("Users")?.GetMethod
+            ?? typeof(IUserManager).GetMethod("GetUsers", Type.EmptyTypes)
+            ?? throw new MissingMethodException(nameof(IUserManager), "Users or GetUsers"))
+        .CreateDelegate<Func<IUserManager, IEnumerable<User>>>());
+
     public BaseItem? Get(string id) => library.GetItemById(Guid.ParseExact(id, "N"));
     public string? TitleType(BaseItem item)
     {
@@ -61,7 +60,7 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     public string? Series(BaseItem item) => item is Episode e && e.SeriesId != Guid.Empty ? e.SeriesId.ToString("N") : null;
     private User[] BoundedUsers()
     {
-        var result = AllUsers().Take(Wire.MaxUsers + 1).ToArray();
+        var result = Enumerate.Value(users).Take(Wire.MaxUsers + 1).ToArray();
         if (result.Length > Wire.MaxUsers) throw new TooManyUsersException();
         return result;
     }

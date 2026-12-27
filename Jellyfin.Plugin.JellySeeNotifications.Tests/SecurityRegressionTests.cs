@@ -353,7 +353,8 @@ public sealed class SecurityRegressionTests
     {
         string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../.."));
         var net9 = AssemblyName.GetAssemblyName(Path.Combine(root, "Jellyfin.Plugin.JellySeeNotifications/bin/Release/net9.0/Jellyfin.Plugin.JellySeeNotifications.dll")).Version;
-        var net10 = typeof(Engine).Assembly.GetName().Version;
+        var net10 = AssemblyName.GetAssemblyName(Path.Combine(root, "Jellyfin.Plugin.JellySeeNotifications/bin/Release/net10.0/Jellyfin.Plugin.JellySeeNotifications.dll")).Version;
+        Assert.Equal(Environment.Version.Major == 9 ? net9 : net10, typeof(Engine).Assembly.GetName().Version);
         // The release version comes from the project, so a version bump can't silently skip this check.
         string declared = System.Xml.Linq.XDocument.Load(Path.Combine(root, "Jellyfin.Plugin.JellySeeNotifications/Jellyfin.Plugin.JellySeeNotifications.csproj")).Descendants("ReleaseVersion").Single().Value;
         var release = Version.Parse(declared); Assert.Equal(0, release.Revision);
