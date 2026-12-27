@@ -738,7 +738,7 @@ public sealed class NotificationService : BackgroundService
             var evaluationFailure = engine.EvaluationFailure;
             if (error == "itemEvaluationFailed" && evaluationFailure == null) SetError("none");
             long? requiredFailure = rosterFailure is long r && evaluationFailure is long e ? Math.Min(r, e) : rosterFailure ?? evaluationFailure;
-            var pendingAdd = journal.State.Notices.Values.Where(n => n.Stage == "pendingAdd").MinBy(n => n.FirstSeenAt);
+            var pendingAdd = engine.OldestPendingAlert(Now);
             long? additionStamp = pendingAdd == null ? null : Mono - Math.Clamp(Now - pendingAdd.FirstSeenAt, 0, 86400) * timeProvider.TimestampFrequency;
             string cause = error;
             if (cause is "none" or "itemEvaluationFailed")

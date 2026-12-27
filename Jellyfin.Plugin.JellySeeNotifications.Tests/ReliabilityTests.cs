@@ -892,24 +892,55 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public async Task PendingAdditionHasFiveMinutesGraceAfterFallback()
+    private static async Task AdvanceTo(Clock clock, ServiceHarness h, long start, int seconds)
+    {
+        while (clock.GetElapsedTime(start).TotalSeconds < seconds)
+        {
+            clock.Advance(TimeSpan.FromSeconds(Math.Min(5, seconds - clock.GetElapsedTime(start).TotalSeconds)));
+            await Task.Delay(5);
+        }
+        await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+    }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task ScanHoldAndEvaluatedEmptyAudienceStayHealthyPastTwentyMinutes(bool scan)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
-        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], ReadyValue = false, AudienceAllowed = false };
-        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }], Digest = scan ? "aaaaaaaaaaaaaaaa" : null,
+            ReadyValue = scan, AudienceAllowed = scan };
+        fake.Add(1);
+        bool running = scan;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
+            compat: fake, tasks: RefreshTasks(() => running));
         await h.Service.StartAsync(default);
         try
         {
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            long start = clock.GetTimestamp();
             fake.Add(2); h.EmitAdd(2);
             await Pump(clock, () => fake.Reads.Contains(Id(2)));
-            for (int i = 0; i < 117; i++) { clock.Advance(TimeSpan.FromSeconds(10)); await Task.Delay(8); }
-            await Pump(clock, () => fake.AudienceCalls > 0 && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            await AdvanceTo(clock, h, start, 1260);
+            Assert.Equal(scan, fake.AudienceCalls == 0);
+            Assert.Empty(SentEvents(h));
             Assert.Equal("healthy", h.Service.Health().Health);
-            clock.Advance(TimeSpan.FromMinutes(1));
-            await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
-            Assert.Equal("not", h.Service.Health().Health);
-            Assert.Equal(0, h.Service.Snapshot.OutboxDepth);
+            if (scan)
+            {
+                running = false;
+                await Pump(clock, () => SentEvents(h).Any());
+                Assert.Single(SentEvents(h));
+            }
+            else
+            {
+                // An update invalidates the empty result. A failed retry must count again.
+                fake.Failure = "audience"; h.EmitUpdate(2);
+                await Pump(clock, () => h.Service.Snapshot.ErrorCode == "itemEvaluationFailed");
+                Assert.Equal("not", h.Service.Health().Health);
+                fake.Failure = null;
+                await Pump(clock, () => h.Service.Health().Health == "healthy");
+                await AdvanceTo(clock, h, start, 1850);
+                await Pump(clock, () => h.Service.Snapshot.DroppedTotal == 1);
+                Assert.Empty(SentEvents(h));
+            }
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
@@ -1728,11 +1759,15 @@ public sealed class ReliabilityTests
     [Fact] public void RunningRefreshMediaLibraryTaskUsesJellyfinsActualScheduledTaskKey()
     {
         bool running = true;
-        var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
-        var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_State" => running ? TaskState.Running : TaskState.Idle, _ => throw new InvalidOperationException() });
-        var manager = Proxy<ITaskManager>((method, _) => method.Name == "get_ScheduledTasks" ? new[] { worker } : throw new InvalidOperationException());
-        using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock(), manager);
+        using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock(), RefreshTasks(() => running));
         Assert.True(lanes.ScanRunning); running = false; Assert.False(lanes.ScanRunning);
+    }
+
+    private static ITaskManager RefreshTasks(Func<bool> running)
+    {
+        var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
+        var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_State" => running() ? TaskState.Running : TaskState.Idle, _ => throw new InvalidOperationException() });
+        return Proxy<ITaskManager>((method, _) => method.Name == "get_ScheduledTasks" ? new[] { worker } : throw new InvalidOperationException());
     }
 
     [Fact] public async Task CensusReadinessCacheCannotPostponeTheFifteenMinuteFallback()
@@ -2174,6 +2209,7 @@ public sealed class ReliabilityTests
         internal Library[] Libraries = [];
         internal volatile string? Failure;
         internal bool FailInventory;
+        internal string? Digest;
         internal string[] DescribeFolders = [Id(8)];
         internal IReadOnlyList<Guid>? CensusIds;
         internal string? BlockedLibrary;
@@ -2184,7 +2220,7 @@ public sealed class ReliabilityTests
         public BaseItem? Get(string id) { if (Failure == "metadata" && id == Id(2)) throw new IOException(); var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
         public string? TitleType(BaseItem item) => "Movie";
         public bool IsTitle(BaseItem item) => true;
-        public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, null, seq, life); }
+        public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, Digest, seq, life); }
         internal string[] AdminHashes = [UserHash];
         public string[] AdminUserHashes(string serverKey) => AdminHashes;
         internal bool ReadyValue = true;
@@ -2225,7 +2261,7 @@ public sealed class ReliabilityTests
         internal ServiceHarness(string path, Clock clock, PluginConfiguration config, Func<(string Directory, string Root)>? paths = null,
             Func<TimeSpan, CancellationToken, Task>? retry = null, RecordingLog? logger = null,
             Func<string, string, CancellationToken, StateOwnership, Journal>? factory = null, CompatFake? compat = null,
-            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null)
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null)
         {
             Config = config; Compat = compat ?? new CompatFake();
             Relay = new RelayClient(new Handler(async (request, ct) =>
@@ -2249,7 +2285,7 @@ public sealed class ReliabilityTests
                 if (method.Name == "remove_ItemUpdated") Updated -= (EventHandler<ItemChangeEventArgs>)args![0]!;
                 return null;
             }), Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
-                () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, openJournal: factory);
+                () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
         }
         public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3))); Relay.Dispose(); }
     }

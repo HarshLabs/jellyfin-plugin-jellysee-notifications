@@ -23,6 +23,13 @@ public sealed class Engine
         internal readonly Dictionary<string, long> Proofs = new(StringComparer.Ordinal);
     }
     public State State => journal.State;
+    // Only a completed decision can excuse an overdue addition. An asynchronous
+    // retry leaves that decision in force until its result is available.
+    private readonly HashSet<string> waitingAdds = new(StringComparer.Ordinal);
+    internal Notice? OldestPendingAlert(long now) => State.Notices.Values
+        .Where(n => n.Stage == "pendingAdd" && n.EnqueuedSeq > State.Health.QuietThroughSeq &&
+            Rules.Audible(n, now) && !waitingAdds.Contains(n.EventId)).MinBy(n => n.FirstSeenAt);
+
     // A successful read of another item (or metadata for a failed audience)
     // is not evidence that this required evaluation has recovered.
     private readonly TimeProvider clock;
@@ -53,6 +60,7 @@ public sealed class Engine
     }
     private void CancelNotice(string eventId)
     {
+        waitingAdds.Remove(eventId);
         if (!State.Notices.TryGetValue(eventId, out var n)) return;
         if (n.Op == "summary")
         {
@@ -219,6 +227,7 @@ public sealed class Engine
         {
             var n = ClockSafe(pending);
             if (!BudgetAvailable()) { WorkPending = true; break; }
+            bool wasWaiting = waitingAdds.Remove(n.EventId);
             try
             {
                 var item = Evaluate(n, false, () => source.Read(n.Id!, n.FirstSeenAt, now));
@@ -252,8 +261,9 @@ public sealed class Engine
                 }
                 bool duplicate = description.ProviderDigest is not null && State.Index.Values.Any(t => t.Id != n.Id && t.Type == description.Type && t.ProviderDigest == description.ProviderDigest);
                 if (!n.Folded && !quiet && duplicate && n.HoldUntil == 0)
-                { Put(n with { HoldUntil = n.FirstSeenAt + 1800, HoldForScan = source.ScanRunning }); continue; }
-                if (!n.Folded && !quiet && duplicate && (n.HoldForScan ? source.ScanRunning && now < n.HoldUntil : now < n.FirstSeenAt + Rules.MoveWindow)) continue;
+                { Put(n with { HoldUntil = n.FirstSeenAt + 1800, HoldForScan = source.ScanRunning }); waitingAdds.Add(n.EventId); continue; }
+                if (!n.Folded && !quiet && duplicate && (n.HoldForScan ? source.ScanRunning && now < n.HoldUntil : now < n.FirstSeenAt + Rules.MoveWindow))
+                { waitingAdds.Add(n.EventId); continue; }
                 // Coverage can reduce receipt authority only after a possible move resolves.
                 // Preserve origin/time; fold an uncovered live original into ordinary recovery.
                 bool uncovered = n.CoverageId is { } proof && (description.Folders.Length == 0 || (proof.Length == 0 || !description.Folders.All(State.Coverages[proof].Folders.Contains)));
@@ -280,11 +290,16 @@ public sealed class Engine
                 if (audience.Length == 0)
                 {
                     if (Rules.AudienceExpired(n, now)) Drop(n.EventId);
+                    else waitingAdds.Add(n.EventId);
                     continue;
                 }
                 Put(n with { Stage = "outbox", ReadyAt = now, Folders = description.Folders, ProviderDigest = description.ProviderDigest, Series = item.Series, Audience = audience, At = source.AudienceEvaluatedAt(n.Id, description.Folders, now), Quiet = quiet });
             }
-            catch (LibraryPendingException) { WorkPending = true; }
+            catch (LibraryPendingException)
+            {
+                if (wasWaiting) waitingAdds.Add(n.EventId);
+                WorkPending = true;
+            }
             catch (LibraryCallException) { error("requiredCallTimeout"); }
             catch (TooManyUsersException) { error("tooManyUsers"); return; }
             catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or StatePersistenceException)) { error("itemEvaluationFailed"); }
