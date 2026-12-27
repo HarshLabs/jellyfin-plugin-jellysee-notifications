@@ -258,12 +258,20 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         adapter?.StartRoster(clock);
         Census = new("census", clock); Live = new("live items", clock); repairs = new("daily audit", clock);
     }
-    internal IScheduledTaskWorker? RunningRefresh => tasks?.ScheduledTasks.FirstOrDefault(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State == TaskState.Running);
+    internal IScheduledTaskWorker? Refresh => tasks?.ScheduledTasks.FirstOrDefault(t => t.ScheduledTask.Key == "RefreshLibrary");
+    internal IScheduledTaskWorker? RunningRefresh => Refresh is { State: not TaskState.Idle } worker ? worker : null;
     public bool ScanRunning => RunningRefresh != null;
     internal bool Stuck => Census.Stuck || Live.Stuck;
     internal bool Pending => Census.Pending || Live.Pending;
     internal bool Stalled => Census.Stalled || Live.Stalled;
-    internal InventoryView Inventory() => Census.Poll("inventory:" + censusEpoch, () => { var view = compat.ReadInventory(); return new InventoryView(view.Libraries.Select(l => l with { Locations = l.Locations.ToArray() }).ToArray(), view.Roots.ToArray()); });
+    internal (InventoryView View, TaskResult? Result) Inventory(bool checkCompletion = false) =>
+        Census.Poll("inventory:" + censusEpoch, () =>
+        {
+            var view = compat.ReadInventory();
+            // Jellyfin may read task history from disk on first access.
+            var result = checkCompletion && Refresh is { State: TaskState.Idle } worker ? worker.LastExecutionResult : null;
+            return (new InventoryView(view.Libraries.Select(l => l with { Locations = l.Locations.ToArray() }).ToArray(), view.Roots.ToArray()), result);
+        });
     internal IReadOnlyList<Guid> Ids(string folder, string pass = "")
     {
         string request = "ids:" + folder + ":" + censusEpoch + ":" + pass;

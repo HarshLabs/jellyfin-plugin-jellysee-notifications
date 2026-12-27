@@ -153,7 +153,7 @@ public sealed class CompatTests
         using var temp = new TempDirectory(); string root = System.IO.Path.Combine(temp.Path, "libraries"); Directory.CreateDirectory(root);
         string folder = System.IO.Path.Combine(root, "Books"); Directory.CreateDirectory(folder); File.WriteAllText(System.IO.Path.Combine(folder, "location.mblink"), "/private/media");
         var info = new VirtualFolderInfo { Name = "Books", ItemId = Id(8), Locations = [], LibraryOptions = new LibraryOptions() };
-        var library = Stub.Create<ILibraryManager>((m, _) => m.Name == "GetVirtualFolders" ? new List<VirtualFolderInfo> { info } : throw new NotSupportedException(m.Name));
+        var library = Stub.Create<ILibraryManager>((m, _) => m.Name == "GetVirtualFolders" ? new List<VirtualFolderInfo> { info } : m.Name == "GetItemById" ? new CollectionFolder { PhysicalFolderIds = [] } : throw new NotSupportedException(m.Name));
         var compat = new JellyfinCompat(library, Users(), Stub.Create<IServerApplicationPaths>((m, _) => m.Name == "get_DefaultUserViewsPath" ? root : throw new NotSupportedException(m.Name)));
         Assert.Throws<IOException>(() => compat.Inventory());
         info.Locations = ["/private/media"];

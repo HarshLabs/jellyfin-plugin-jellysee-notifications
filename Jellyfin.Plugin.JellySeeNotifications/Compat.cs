@@ -146,9 +146,9 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
             // that path in the existing fingerprint so resolution starts a silent
             // baseline even across restarts. Never probe the mount ourselves.
             HashSet<string>? mapped = null;
-            if (info.Locations.Length > 1 && logicalId.Length != 0 && Get(logicalId) is CollectionFolder folder)
+            if (info.Locations.Length > 0 && logicalId.Length != 0)
             {
-                var physical = folder.PhysicalFolderIds.ToArray();
+                var physical = (Get(logicalId) as CollectionFolder)?.PhysicalFolderIds.ToArray() ?? [];
                 if (physical.Length < info.Locations.Length)
                     mapped = physical.Select(PhysicalPath).OfType<string>().ToHashSet(PathComparer);
             }

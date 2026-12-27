@@ -43,7 +43,7 @@ public sealed class ReconcileQueue
         {
             if (remaining.Count == 0 && (requested || scoped.Count != 0))
             {
-                foreach (var library in current.Where(l => requested || scoped.Contains(l.Id)).OrderBy(l => l.Id))
+                foreach (var library in current.Where(l => requested || scoped.Contains(l.Id)).OrderByDescending(l => l.BaselineComplete).ThenBy(l => l.Id))
                     remaining.Enqueue(library.Id);
                 requested = false;
                 scoped.Clear();

@@ -1387,9 +1387,9 @@ public sealed partial class ReliabilityTests
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }], Digest = scan ? "aaaaaaaaaaaaaaaa" : null,
             ReadyValue = scan, AudienceAllowed = scan };
         fake.Add(1);
-        bool running = false;
+        bool running = false; Action? startRefresh = null, finish = null;
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
-            compat: fake, tasks: RefreshTasks(() => running));
+            compat: fake, tasks: RefreshTasks(() => running, f => finish = f, f => startRefresh = f, queue: () => { startRefresh!(); finish!(); }));
         await h.Service.StartAsync(default);
         try
         {
@@ -2285,12 +2285,14 @@ public sealed partial class ReliabilityTests
     }
 
     private static ITaskManager RefreshTasks(Func<bool> running, Action<Action>? onCompletion = null,
-        Action<Action>? onStart = null, Func<TaskCompletionStatus>? result = null, Func<double?>? progress = null)
+        Action<Action>? onStart = null, Func<TaskCompletionStatus>? result = null, Func<double?>? progress = null,
+        Func<TaskState>? state = null, Func<TaskResult?>? last = null, Action? queue = null)
     {
         var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
-        var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_CurrentProgress" => progress?.Invoke(), "get_State" => running() ? TaskState.Running : TaskState.Idle, _ => throw new InvalidOperationException() });
+        var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_CurrentProgress" => progress?.Invoke(), "get_LastExecutionResult" => last?.Invoke(), "get_State" => state?.Invoke() ?? (running() ? TaskState.Running : TaskState.Idle), _ => throw new InvalidOperationException() });
         return Proxy<ITaskManager>((method, args) =>
         {
+            if (method.Name == "QueueScheduledTask") { queue?.Invoke(); return null; }
             if (method.Name == "get_ScheduledTasks") return new[] { worker };
             if (method.Name == "add_TaskExecuting")
                 onStart?.Invoke(() => ((EventHandler<Jellyfin.Data.Events.GenericEventArgs<IScheduledTaskWorker>>)args![0]!)(null, new(worker)));
@@ -2863,6 +2865,8 @@ public sealed partial class ReliabilityTests
             Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null, IJellyfinCompat? adapter = null, Plugin? plugin = null)
         {
             Config = config; Compat = compat ?? new CompatFake();
+            Action? start = null, finish = null;
+            tasks ??= RefreshTasks(() => false, f => finish = f, f => start = f, queue: () => { start!(); finish!(); });
             Relay = new RelayClient(new Handler(async (request, ct) =>
             {
                 string body = await request.Content!.ReadAsStringAsync(ct); Posts.Enqueue((request.RequestUri!.Segments[^1], body));

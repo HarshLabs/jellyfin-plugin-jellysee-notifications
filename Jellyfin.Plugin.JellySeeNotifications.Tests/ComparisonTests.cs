@@ -228,6 +228,8 @@ public sealed partial class ReliabilityTests
             Assert.False(fake.FailedId!.TryGetTarget(out _));
             fake.Failure = null; h.EmitUpdate(2);
             await Pump(clock, () => fake.Reads.Contains(Id(2)));
+            await Tick(clock);
+            Assert.Equal("none", h.Service.Snapshot.ErrorCode);
         }
         finally { await h.Service.StopAsync(default); }
     }
@@ -567,12 +569,12 @@ public sealed partial class ReliabilityTests
     }
 
     [Theory] [InlineData(true)] [InlineData(false)]
-    public async Task StartupRefreshCannotSealANewEmptyLibrary(bool import)
+    public async Task CancelledRefreshCannotSealANewEmptyLibrary(bool import)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
         bool running = true; Action? start = null, complete = null;
-        var status = TaskCompletionStatus.Completed;
+        var status = TaskCompletionStatus.Cancelled;
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
             tasks: RefreshTasks(() => running, callback => complete = callback, callback => start = callback, () => status));
         await h.Service.StartAsync(default);
@@ -615,7 +617,11 @@ public sealed partial class ReliabilityTests
         for (int i = 1; i <= 200; i++) fake.Add(i);
         bool running = true; Action? complete = null;
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
-            tasks: RefreshTasks(() => running, callback => complete = callback));
+            tasks: RefreshTasks(() => running, callback => complete = callback, last: () => new()
+            {
+                Status = TaskCompletionStatus.Completed, StartTimeUtc = clock.GetUtcNow().UtcDateTime.AddHours(-1),
+                EndTimeUtc = clock.GetUtcNow().UtcDateTime
+            }));
         await h.Service.StartAsync(default);
         try
         {
