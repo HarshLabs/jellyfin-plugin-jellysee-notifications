@@ -516,4 +516,65 @@ public sealed partial class ReliabilityTests
         }
         finally { await h.Service.StopAsync(default); }
     }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task LongRefreshParksBaselineAndResumesOnlyNewTitles(bool completionEvent)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        fake.Add(1); fake.Add(2);
+        bool running = true; Action? complete = null;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            tasks: RefreshTasks(() => running, callback => complete = callback));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 2);
+            clock.Advance(TimeSpan.FromMinutes(16));
+            await Tick(clock);
+            Assert.Single(fake.Queries);
+            fake.Add(3); h.EmitAdd(3);
+            running = false;
+            if (completionEvent) complete!();
+            else clock.Advance(TimeSpan.FromSeconds(121));
+            await Tick(clock, 25);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            Assert.Equal(3, h.Service.Snapshot.IndexCount);
+            Assert.Equal(3, fake.Reads.Count);
+            Assert.Empty(SentEvents(h));
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public async Task RefreshWaitOnlyStaysHealthyWhileTaskProgressAdvances()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        fake.Add(1);
+        double progress = 1;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            tasks: RefreshTasks(() => true, progress: () => progress));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 1);
+            for (int i = 0; i < 12; i++)
+            {
+                progress += 4;
+                clock.Advance(TimeSpan.FromMinutes(10));
+                await Tick(clock, 8);
+                Assert.Equal("healthy", h.Service.Health().Health);
+                Assert.InRange(Heartbeat.Age(clock, h.Service.Snapshot.UncoveredStamp), 0, 30);
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                clock.Advance(TimeSpan.FromMinutes(10));
+                await Tick(clock, 8);
+            }
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.True(Heartbeat.Age(clock, h.Service.Snapshot.UncoveredStamp) > 1800);
+            Assert.Single(fake.Queries);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
 }

@@ -96,7 +96,11 @@ recovery and residual filesystem limits.
 The initial baseline indexes existing titles silently. New libraries and changes
 to the configured roots require a fresh baseline. Imports from a new root stay
 silent even if Jellyfin announces them before inventory catches up. If a library
-refresh is running, baseline completion waits for a pass after it ends.
+refresh is running, the plugin waits for it to end, then compares IDs again
+and skips titles already indexed for that library. Advancing Jellyfin task
+progress keeps that wait healthy. A new, empty baseline stays silent until
+a successful library refresh that started after discovery. Waiting for that
+first refresh to start does not count as an outage.
 
 At startup and every fifteen minutes the plugin compares IDs using one unpaged
 `GetItemIds` query per library over its physical roots. Unresolved or incomplete

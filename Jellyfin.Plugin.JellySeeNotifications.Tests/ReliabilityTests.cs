@@ -1861,10 +1861,10 @@ public sealed partial class ReliabilityTests
     }
 
     private static ITaskManager RefreshTasks(Func<bool> running, Action<Action>? onCompletion = null,
-        Action<Action>? onStart = null, Func<TaskCompletionStatus>? result = null)
+        Action<Action>? onStart = null, Func<TaskCompletionStatus>? result = null, Func<double?>? progress = null)
     {
         var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
-        var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_State" => running() ? TaskState.Running : TaskState.Idle, _ => throw new InvalidOperationException() });
+        var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_CurrentProgress" => progress?.Invoke(), "get_State" => running() ? TaskState.Running : TaskState.Idle, _ => throw new InvalidOperationException() });
         return Proxy<ITaskManager>((method, args) =>
         {
             if (method.Name == "get_ScheduledTasks") return new[] { worker };

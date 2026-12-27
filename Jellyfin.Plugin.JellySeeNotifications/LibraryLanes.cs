@@ -161,7 +161,8 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         adapter?.StartRoster(clock);
         Census = new("census", clock); Live = new("live items", clock); repairs = new("daily audit", clock);
     }
-    public bool ScanRunning => tasks?.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State == TaskState.Running) == true;
+    internal IScheduledTaskWorker? RunningRefresh => tasks?.ScheduledTasks.FirstOrDefault(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State == TaskState.Running);
+    public bool ScanRunning => RunningRefresh != null;
     internal bool Stuck => Census.Stuck || Live.Stuck;
     internal bool Pending => Census.Pending || Live.Pending;
     internal bool Stalled => Census.Stalled || Live.Stalled;
