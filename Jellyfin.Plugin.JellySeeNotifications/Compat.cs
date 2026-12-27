@@ -96,6 +96,8 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
             (item is null || item.IsVisibleStandalone(u)) && routes.Any(f => f.IsVisible(u)))
             .Select(u => Identity.UserHash(key, u.Id)).Order(StringComparer.Ordinal).ToArray();
     }
+    // Inventory and membership queries run serially on the census lane.
+    private LibraryRoot[] roots = [];
     public Library[] Inventory() => ReadInventory().Libraries;
     public InventoryView ReadInventory()
     {
@@ -118,17 +120,27 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         }
         // Detect a mutation during either enumeration; never mistake a partial poll for a deletion.
         if (!directories.Order().SequenceEqual(Directory.GetDirectories(root, "*", options).Order())) throw new IOException("Unstable library inventory");
-        return new(inventory.ToArray(), roots.ToArray());
+        this.roots = roots.ToArray();
+        return new(inventory.ToArray(), this.roots);
     }
     public IReadOnlyList<Guid> Ids(string libraryId)
     {
         if (Get(libraryId) is not CollectionFolder folder) throw new IOException("Library is not resolved");
         // GetItemIds bypasses GetItemsResult's ParentId -> ancestor conversion on both ABIs.
         // Match LibraryManager.GetTopParentIdsForQuery(CollectionFolder) explicitly.
-        if (folder.PhysicalFolderIds.Length == 0) throw new IOException("Physical folders are not resolved");
+        var physical = folder.PhysicalFolderIds.ToArray();
+        if (physical.Length == 0) throw new IOException("Physical folders are not resolved");
+        var expected = roots.Where(r => r.Id == libraryId).Select(r => Path.TrimEndingDirectorySeparator(r.Path))
+            .ToHashSet(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        if (expected.Count != 0)
+        {
+            var resolved = physical.Select(id => library.GetItemById(id) is Folder { Path: { } path }
+                ? Path.TrimEndingDirectorySeparator(path) : throw new IOException("Missing physical folder"));
+            if (!expected.SetEquals(resolved)) throw new IOException("Physical folders changed");
+        }
         return library.GetItemIds(new InternalItemsQuery
         {
-            TopParentIds = folder.PhysicalFolderIds, Recursive = true, IncludeItemTypes = Kinds,
+            TopParentIds = physical, Recursive = true, IncludeItemTypes = Kinds,
             IsVirtualItem = false, EnableTotalRecordCount = false
         });
     }

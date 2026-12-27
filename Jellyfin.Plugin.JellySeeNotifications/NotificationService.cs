@@ -24,6 +24,7 @@ public sealed class NotificationService : BackgroundService
     private readonly Func<TimeSpan, CancellationToken, Task> stateRetryDelay;
     private readonly TimeProvider timeProvider;
     private readonly LibraryLanes lanes;
+    private readonly ITaskManager? tasks;
     private readonly Func<string, string, CancellationToken, StateOwnership, Journal> openJournal;
     private readonly DiagnosticsRing diagnostics;
     private readonly HeartbeatLimiter limiter;
@@ -68,7 +69,7 @@ public sealed class NotificationService : BackgroundService
     private long Now { get { var anchor = Volatile.Read(ref utcAnchor); return anchor.Utc + (long)timeProvider.GetElapsedTime(anchor.Stamp).TotalSeconds; } }
     private long WallNow => timeProvider.GetUtcNow().ToUnixTimeSeconds();
     private long Mono => timeProvider.GetTimestamp();
-    private sealed record Signal(string Op, string Id, string? Type, string EventId, long At, string Setup, ImmutableHashSet<string> Coverage, long Sequence, string Origin, long ClockEpoch);
+    private sealed record Signal(string Op, string Id, string? Type, string EventId, long At, string Setup, ImmutableHashSet<string> Coverage, long Sequence, string Origin, long ClockEpoch, string? UnresolvedPath, long InventoryVersion);
     private sealed record BindWork(Binding Binding, TaskCompletionSource<bool> Completion, long Sequence);
 
     public NotificationService(ILibraryManager library, IJellyfinCompat compat, IServerApplicationHost host, RelayClient relay, ILogger<NotificationService> logger, ITaskManager tasks)
@@ -86,6 +87,7 @@ public sealed class NotificationService : BackgroundService
         this.stateRetryDelay = stateRetryDelay ?? Task.Delay; this.timeProvider = timeProvider ?? TimeProvider.System;
         utcAnchor = new(this.timeProvider.GetUtcNow().ToUnixTimeSeconds(), Mono);
         snapshot = new() { ProgressStamp = Mono };
+        this.tasks = tasks;
         lanes = new(compat, Identity.ServerKey(host.SystemId), this.timeProvider, tasks);
         relayHealth = new(this.timeProvider);
         limiter = new(this.timeProvider); diagnostics = new(statePaths, this.timeProvider);
@@ -106,6 +108,21 @@ public sealed class NotificationService : BackgroundService
     }
     private readonly HashSet<string> dirtyLibraries = new(StringComparer.Ordinal);
     private bool inventoryChanged;
+    private long inventoryVersion;
+    private readonly HashSet<LibraryRoot> importing = [];
+    private readonly Dictionary<string, long> importChanges = new(StringComparer.Ordinal);
+    private void RefreshEnded(object? sender, TaskCompletionEventArgs args)
+    {
+        if (args.Task.ScheduledTask.Key != "RefreshLibrary") return;
+        lock (coverageGate)
+        {
+            foreach (string id in importChanges.Keys)
+            {
+                importChanges[id]++;
+                dirtyLibraries.Add(id);
+            }
+        }
+    }
     private readonly Queue<string> updates = new();
     private readonly HashSet<string> queuedUpdates = new(StringComparer.Ordinal);
     private void FolderChanged(BaseItem item)
@@ -150,8 +167,21 @@ public sealed class NotificationService : BackgroundService
         lock (coverageGate)
         {
             string id = item.Id.ToString("N");
-            if (op == "add") signalledAdds[id] = signalledAdds.GetValueOrDefault(id) + 1;
-            var signal = new Signal(op, id, type, Identity.EventId(), Now, Volatile.Read(ref setupHash), Volatile.Read(ref covered), ++signalSequence, ReceiptOrigin(item.Path), clockEpoch);
+            string? unresolved = null;
+            var roots = MatchingRoots(item.Path).ToArray();
+            string origin = roots.Length != 0 && roots.All(r => covered.Contains(r.Id)) ? "live" : "recovery";
+            if (op == "add")
+            {
+                if (DuringImport(roots)) return;
+                if (roots.Length == 0 && !string.IsNullOrEmpty(item.Path))
+                {
+                    unresolved = item.Path;
+                    inventoryChanged = true;
+                }
+                signalledAdds[id] = signalledAdds.GetValueOrDefault(id) + 1;
+            }
+            var signal = new Signal(op, id, type, Identity.EventId(), Now, Volatile.Read(ref setupHash), covered,
+                ++signalSequence, origin, clockEpoch, unresolved, inventoryVersion);
             if (!channel.Writer.TryWrite(signal)) CompleteSignal(signal);
         }
     }
@@ -168,14 +198,13 @@ public sealed class NotificationService : BackgroundService
             if (normalized.Equals(prefix, comparison) || normalized.StartsWith(prefix + "/", comparison)) yield return root;
         }
     }
-    private string ReceiptOrigin(string? path)
+    // Historical callbacks belong to the baseline. If one arrives after
+    // the ID query, require a fresh snapshot before sealing that baseline.
+    private bool DuringImport(LibraryRoot[] roots)
     {
-        bool matched = false;
-        foreach (var root in MatchingRoots(path))
-        {
-            matched = true; if (!covered.Contains(root.Id)) return "recovery";
-        }
-        return matched ? "live" : "recovery";
+        if (roots.Length == 0 || !roots.All(importing.Contains)) return false;
+        foreach (var root in roots) importChanges[root.Id]++;
+        return true;
     }
     private void CompleteSignal(Signal signal)
     {
@@ -252,6 +281,7 @@ public sealed class NotificationService : BackgroundService
                 finally
                 {
                     Volatile.Write(ref enabled, false); UncoverLibraries();
+                    if (tasks != null) tasks.TaskCompleted -= RefreshEnded;
                     library.ItemAdded -= Added; library.ItemRemoved -= Removed; library.ItemUpdated -= Updated;
                 }
                 // No second writer, even if construction failed before returning a Journal.
@@ -338,6 +368,8 @@ public sealed class NotificationService : BackgroundService
         SetError(journal.RecoveredCorruption ? "stateRecovered" : "none");
         Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
         storageOpened.TrySetResult();
+        lock (coverageGate) { libraryRoots = []; importing.Clear(); importChanges.Clear(); }
+        if (tasks != null) tasks.TaskCompleted += RefreshEnded;
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
         var baselineProgress = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -467,6 +499,15 @@ public sealed class NotificationService : BackgroundService
                     string origin = signal.Origin;
                     if (signal.Op == "add")
                     {
+                        if (signal.UnresolvedPath is { } path)
+                        {
+                            lock (coverageGate)
+                            {
+                                if (signal.InventoryVersion == inventoryVersion)
+                                { pendingSignals.Enqueue(signal); retry = true; continue; }
+                                if (DuringImport(MatchingRoots(path).ToArray())) continue;
+                            }
+                        }
                         if (journal.State.Notices.Values.Any(n => n.Op == "add" && n.Id == signal.Id && n.Life == engine.Life(signal.Id))) continue;
                         // Admit before any metadata call. AdvanceAdds owns evaluation and replay.
                         lanes.Invalidate(signal.Id);
@@ -535,7 +576,29 @@ public sealed class NotificationService : BackgroundService
                         emptyPolls = poll.EmptyPolls;
                         if (poll.Complete)
                         {
-                            lock (coverageGate) libraryRoots = view.Roots.Where(r => poll.Current.Any(l => l.Id == r.Id)).ToImmutableArray();
+                            lock (coverageGate)
+                            {
+                                inventoryVersion++;
+                                libraryRoots = view.Roots.Where(r => poll.Current.Any(l => l.Id == r.Id)).ToImmutableArray();
+                                foreach (var old in journal.State.Libraries.Values)
+                                {
+                                    var next = poll.Current.FirstOrDefault(l => l.Id == old.Id);
+                                    if (next != null && old.Locations.SequenceEqual(next.Locations)) continue;
+                                    UncoverLibraries(old.Id);
+                                    baselineProgress.Remove(old.Id);
+                                    importChanges.Remove(old.Id);
+                                    importing.RemoveWhere(r => r.Id == old.Id);
+                                    if (scan?.Library.Id == old.Id) scan = null;
+                                }
+                                foreach (var next in poll.Current.Where(l => !l.BaselineComplete))
+                                {
+                                    if (!importChanges.TryAdd(next.Id, 0)) continue;
+                                    var prior = journal.State.Libraries.GetValueOrDefault(next.DirectoryKey);
+                                    foreach (var root in libraryRoots.Where(r => r.Id == next.Id))
+                                        if (prior is not { BaselineComplete: true } || !prior.Locations.Contains(Identity.Hash(root.Path)))
+                                            importing.Add(root);
+                                }
+                            }
                             inventoryComplete = true;
                             if (error == "inventoryIncomplete") SetError("none");
                             if (ReconcileInventory(journal, engine, poll, now, setupHash))
@@ -552,12 +615,19 @@ public sealed class NotificationService : BackgroundService
                     catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { emptyPolls = 0; inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
                 }
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
-                if (scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)
-                { scan = new(folder, journal.State.Seq, journal.State, Volatile.Read(ref covered).Contains(folder.Id), Interlocked.Read(ref coverageEpoch)); libraryAt = Mono; }
+                bool inventoryPending = Due(inventoryAt, 120);
+                if (!inventoryPending && scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)
+                {
+                    long changes;
+                    lock (coverageGate) changes = importChanges.GetValueOrDefault(folder.Id);
+                    scan = new(folder, journal.State.Seq, journal.State, Volatile.Read(ref covered).Contains(folder.Id),
+                        Interlocked.Read(ref coverageEpoch), changes);
+                    libraryAt = Mono;
+                }
                 // An initial baseline can take hours. Only new progress counts:
                 // retrying a failed prefix must not hide a stalled installation.
                 var activeScan = scan;
-                if (scan is not null && engine.BudgetAvailable())
+                if (!inventoryPending && scan is not null && (inventoryComplete || scan.Library.BaselineComplete) && engine.BudgetAvailable())
                 {
                     try
                     {
@@ -598,6 +668,21 @@ public sealed class NotificationService : BackgroundService
                         }
                         if (scan.Position == scan.Candidates.Length)
                         {
+                            if (!scan.Library.BaselineComplete)
+                            {
+                                bool running = lanes.ScanRunning;
+                                lock (coverageGate)
+                                {
+                                    if (running || scan.ImportVersion != importChanges.GetValueOrDefault(scan.Library.Id))
+                                    {
+                                        if (!running) reconciliation.Request(scan.Library.Id);
+                                        scan = null;
+                                        throw new LibraryPendingException();
+                                    }
+                                    importChanges.Remove(scan.Library.Id);
+                                    importing.RemoveWhere(r => r.Id == scan.Library.Id);
+                                }
+                            }
                             if (journal.State.Libraries.TryGetValue(scan.Library.DirectoryKey, out var current))
                                 journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
@@ -905,8 +990,9 @@ public sealed class NotificationService : BackgroundService
             return position == ids.Length && time.GetElapsedTime(began).TotalDays >= 1;
         }
     }
-    private sealed class Scan(Library library, long seq, State state, bool wasCovered, long epoch)
+    private sealed class Scan(Library library, long seq, State state, bool wasCovered, long epoch, long importVersion)
     {
+        public long ImportVersion { get; } = importVersion;
         public string PassId { get; } = Identity.EventId();
         public Library Library { get; } = library;
         public string[]? Candidates { get; private set; }

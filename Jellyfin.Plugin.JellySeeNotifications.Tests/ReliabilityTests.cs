@@ -1002,13 +1002,14 @@ public sealed partial class ReliabilityTests
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }], Digest = scan ? "aaaaaaaaaaaaaaaa" : null,
             ReadyValue = scan, AudienceAllowed = scan };
         fake.Add(1);
-        bool running = scan;
+        bool running = false;
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
             compat: fake, tasks: RefreshTasks(() => running));
         await h.Service.StartAsync(default);
         try
         {
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            running = scan;
             long start = clock.GetTimestamp();
             fake.Add(2); h.EmitAdd(2);
             await Pump(clock, () => fake.Reads.Contains(Id(2)));
@@ -1859,11 +1860,17 @@ public sealed partial class ReliabilityTests
         Assert.True(lanes.ScanRunning); running = false; Assert.False(lanes.ScanRunning);
     }
 
-    private static ITaskManager RefreshTasks(Func<bool> running)
+    private static ITaskManager RefreshTasks(Func<bool> running, Action<Action>? onCompletion = null)
     {
         var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
         var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_State" => running() ? TaskState.Running : TaskState.Idle, _ => throw new InvalidOperationException() });
-        return Proxy<ITaskManager>((method, _) => method.Name == "get_ScheduledTasks" ? new[] { worker } : throw new InvalidOperationException());
+        return Proxy<ITaskManager>((method, args) =>
+        {
+            if (method.Name == "get_ScheduledTasks") return new[] { worker };
+            if (method.Name == "add_TaskCompleted")
+                onCompletion?.Invoke(() => ((EventHandler<TaskCompletionEventArgs>)args![0]!)(null, new(worker, new())));
+            return null;
+        });
     }
 
     [Fact] public async Task CensusReadinessCacheCannotPostponeTheFifteenMinuteFallback()
@@ -2311,6 +2318,7 @@ public sealed partial class ReliabilityTests
         internal string? Digest;
         internal string[] DescribeFolders = [Id(8)];
         internal IReadOnlyList<Guid>? CensusIds;
+        internal Func<string, Guid[]>? Membership;
         internal string? BlockedLibrary;
         internal LibraryRoot[]? Roots;
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
@@ -2332,7 +2340,7 @@ public sealed partial class ReliabilityTests
         public string[] Audience(BaseItem? item, string[] folders, string serverKey) { if (Failure == "audience" && item?.Id.ToString("N") == Id(2)) throw new IOException(); Interlocked.Increment(ref AudienceCalls); return AudienceAllowed ? [UserHash] : []; }
         public Library[] Inventory() { Interlocked.Increment(ref Polls); return FailInventory ? throw new IOException("private-library-path") : Libraries; }
         public InventoryView ReadInventory() => new(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
-        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
+        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return Membership?.Invoke(libraryId) ?? CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
     }
     private sealed class RecordingLog : ILogger<NotificationService>
     {

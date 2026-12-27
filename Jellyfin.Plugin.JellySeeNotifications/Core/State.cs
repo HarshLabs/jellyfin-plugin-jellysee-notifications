@@ -294,7 +294,6 @@ public static class InventoryRules
         if (!strictComplete || current.Select(l => l.DirectoryKey).Distinct().Count() != current.Length || current.Select(l => l.Id).Distinct().Count() != current.Length)
             return new(false, 0, [], []);
         if (current.Length == 0 && previous.Count != 0 && emptyPolls == 0) return new(false, 1, [], []);
-        var unchanged = current.Where(n => previous.Any(o => o.DirectoryKey == n.DirectoryKey)).ToArray();
         var missing = previous.Where(o => !current.Any(n => n.DirectoryKey == o.DirectoryKey)).ToArray();
         var added = current.Where(n => !previous.Any(o => o.DirectoryKey == n.DirectoryKey)).ToArray();
         var renames = new Dictionary<string, Library>(StringComparer.Ordinal);
@@ -310,7 +309,10 @@ public static class InventoryRules
         var normalized = current.Select(n =>
         {
             var old = previous.FirstOrDefault(o => o.DirectoryKey == n.DirectoryKey) ?? renames.GetValueOrDefault(n.DirectoryKey);
-            return old is null ? n : n with { Id = Identity.IsId(n.Id) ? n.Id : old.Id, BaselineComplete = old.BaselineComplete, CoveredUntil = old.CoveredUntil };
+            if (old is null) return n;
+            bool sameRoots = old.Locations.SequenceEqual(n.Locations);
+            return n with { Id = Identity.IsId(n.Id) ? n.Id : old.Id, BaselineComplete = sameRoots && old.BaselineComplete,
+                CoveredUntil = sameRoots ? old.CoveredUntil : 0 };
         }).ToArray();
         if (normalized.Any(n => !Identity.IsId(n.Id)) || normalized.Select(n => n.Id).Distinct().Count() != normalized.Length) return new(false, 0, [], []);
         return new(true, 0, normalized, removed);
