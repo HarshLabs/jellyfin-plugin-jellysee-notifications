@@ -49,7 +49,14 @@ public sealed class NotificationService : BackgroundService
         var s = Volatile.Read(ref snapshot); var a = Volatile.Read(ref admins);
         return relayHealth.Apply(s with { AdminUserHashes = a.Hashes, AdminStamp = a.At, TooManyUsers = s.TooManyUsers || a.TooManyUsers, ErrorCode = s.ErrorCode == "none" ? a.ErrorCode : s.ErrorCode });
     }
-    internal RuntimeSnapshot Snapshot => CurrentSnapshot();
+    internal RuntimeSnapshot Snapshot
+    {
+        get
+        {
+            var current = CurrentSnapshot();
+            return configuration().RelayOrigin == RelayClient.Origin ? current : current with { ErrorCode = "invalidConfiguration" };
+        }
+    }
     internal Task DiagnosticsStopped => diagnostics.Completion;
     internal ImmutableHashSet<string> CoveredLibraries => Volatile.Read(ref covered);
     private string setupHash = "";
@@ -164,9 +171,9 @@ public sealed class NotificationService : BackgroundService
     public HealthResponse Health()
     {
         var config = configuration(); var s = CurrentSnapshot();
-        return new(config.Enabled && !string.IsNullOrWhiteSpace(config.Secret) && s.SetupHash == Identity.Hash(config.Secret) && Heartbeat.Healthy(s, timeProvider, lanes.Stuck) ? "healthy" : "not", Identity.Hash(config.Secret));
+        return new(config.Enabled && config.RelayOrigin == RelayClient.Origin && !string.IsNullOrWhiteSpace(config.Secret) && s.SetupHash == Identity.Hash(config.Secret) && Heartbeat.Healthy(s, timeProvider, lanes.Stuck) ? "healthy" : "not", Identity.Hash(config.Secret));
     }
-    public object Diagnostics() => new { status = CurrentSnapshot(), health = Health().Health, causes = diagnostics.Read() };
+    public object Diagnostics() => new { status = Snapshot, health = Health().Health, causes = diagnostics.Read() };
     public async Task<bool> Bind(string registration, string profile, string userHash, CancellationToken ct)
     {
         var config = configuration();
@@ -251,7 +258,7 @@ public sealed class NotificationService : BackgroundService
                 string state = Identity.Hash(config.Secret) + ":" + s.RestartRequired + ":" + s.StorageUnavailable + ":" + lanes.Stuck;
                 bool scheduled = lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(10);
                 bool transition = state != lastState && (lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(5));
-                if (config.Enabled && config.Secret.Length != 0 && (scheduled || transition) && limiter.TryAcquire())
+                if (config.Enabled && config.RelayOrigin == RelayClient.Origin && config.Secret.Length != 0 && (scheduled || transition) && limiter.TryAcquire())
                 {
                     lastAttempt = Mono; lastState = state;
                     try
@@ -607,7 +614,7 @@ public sealed class NotificationService : BackgroundService
                     .OrderBy(b => bindingReportOrder.GetValueOrDefault(ReportKey(b))).ThenBy(b => b.Sequence).ThenBy(b => b.Key, StringComparer.Ordinal)
                     .GroupBy(b => b.SetupHash).Where(g => schedules[g.Key].Due(timeProvider)).OrderBy(g => schedules[g.Key].LastAttempt).FirstOrDefault();
                 bool eventsWaiting = journal.State.Notices.Values.Any(n => n.Stage == "outbox");
-                if (bindingGroup is not null && sentAt.Count < 20 && (!eventsWaiting || bindingSentAt.Count < 10) && engine.BudgetAvailable())
+                if (config.RelayOrigin == RelayClient.Origin && bindingGroup is not null && sentAt.Count < 20 && (!eventsWaiting || bindingSentAt.Count < 10) && engine.BudgetAvailable())
                 {
                     var report = bindingGroup.Take(64).ToArray();
                     byte[] body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { v = 3, server = host.SystemId, bindings = report.Select(b => new { registration = b.Registration, profile = b.Profile, userHash = b.UserHash }) });
@@ -678,7 +685,7 @@ public sealed class NotificationService : BackgroundService
                 var group = groups.Where(g => schedules[g.Key].Due(timeProvider) && Due(batchStarted[g.Key], 1))
                     .OrderBy(g => schedules[g.Key].LastAttempt).FirstOrDefault();
                 var pending = group?.OrderBy(n => n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq ? 0 : 1).ThenBy(n => n.QueuedAt).ToArray() ?? [];
-                if (!tooManyUsers && pending.Length != 0 && engine.BudgetAvailable())
+                if (config.RelayOrigin == RelayClient.Origin && !tooManyUsers && pending.Length != 0 && engine.BudgetAvailable())
                 {
                     var schedule = schedules[group!.Key];
                     while (sentAt.TryPeek(out long sent) && timeProvider.GetElapsedTime(sent) >= TimeSpan.FromMinutes(1)) sentAt.Dequeue();
@@ -714,7 +721,12 @@ public sealed class NotificationService : BackgroundService
                                 var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), credentials[group.Key], "events", batch.Body, batch.Events.Select(n => n.EventId), ct);
                                 RecordExchange(group.Key, "events", result);
                                 if (result.Success)
-                                { engine.Acknowledge(result.Accepted, Now); schedule.Attempts = 0; schedule.Delay(timeProvider, TimeSpan.FromSeconds(result.Accepted.Count == batch.Events.Length ? 0 : 30)); }
+                                {
+                                    if (error == "invalidConfiguration") SetError("none");
+                                    engine.Acknowledge(result.Accepted, Now);
+                                    schedule.Attempts = 0;
+                                    schedule.Delay(timeProvider, TimeSpan.FromSeconds(result.Accepted.Count == batch.Events.Length ? 0 : 30));
+                                }
                                 else
                                 { schedule.Delay(timeProvider, ProbeDelay(result, ++schedule.Attempts)); }
                             }

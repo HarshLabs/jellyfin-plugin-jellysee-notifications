@@ -868,6 +868,55 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task SuccessfulEventRetryClearsOnlyInvalidConfiguration(bool inventoryFails)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds(), outbox: true);
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], Failure = "duplicate" }; fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "invalidConfiguration");
+            Assert.Empty(SentEvents(h));
+            fake.Failure = null;
+            clock.Advance(TimeSpan.FromMinutes(10));
+            await Pump(clock, () => h.Posts.Count(p => p.Route == "heartbeat") >= 2);
+            Assert.Equal("invalidConfiguration", h.Service.Snapshot.ErrorCode);
+            if (inventoryFails)
+            {
+                fake.FailInventory = true;
+                clock.Advance(TimeSpan.FromMinutes(2));
+                await Pump(clock, () => h.Service.Snapshot.ErrorCode == "inventoryIncomplete");
+            }
+            clock.Advance(TimeSpan.FromMinutes(inventoryFails ? 3 : 5));
+            await Pump(clock, () => SentEvents(h).Any() && h.Service.Snapshot.OutboxDepth == 0);
+            Assert.Equal(inventoryFails ? "inventoryIncomplete" : "none", h.Service.Snapshot.ErrorCode);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Fact] public async Task InvalidRelayOriginImmediatelyWithdrawsIdleHealth()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture", RelayOrigin = "" });
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.SetupHash.Length != 0 && !h.Service.Snapshot.StorageUnavailable);
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.Equal("invalidConfiguration", h.Service.Snapshot.ErrorCode);
+            Assert.Empty(h.Posts);
+            h.Config.RelayOrigin = RelayClient.Origin;
+            await Pump(clock, () => h.Service.Health().Health == "healthy" && h.Service.Snapshot.ErrorCode == "none");
+            h.Config.RelayOrigin += "/";
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.Equal("invalidConfiguration", h.Service.Snapshot.ErrorCode);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task SuccessfulHeartbeatCannotClearBindingFailure()
     {
         using var temp = new TempDirectory(); var clock = new Clock();
@@ -2407,7 +2456,7 @@ public sealed class ReliabilityTests
         public string[] Users(string serverKey)
         {
             CheckLookup("roster", null);
-            return [UserHash];
+            return Failure == "duplicate" ? [UserHash, UserHash] : [UserHash];
         }
         internal bool AudienceAllowed = true;
         internal int AudienceCalls;
