@@ -409,4 +409,40 @@ public sealed partial class ReliabilityTests
         using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
         Assert.Empty(j.State.RecoveryItems);
     }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task DecidedAdditionKeepsLiveCoverage(bool goneAtRetry)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }], AudienceAllowed = goneAtRetry };
+        fake.Add(1);
+        bool refuse = goneAtRetry;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            send: (request, _) => Task.FromResult(refuse && request.RequestUri!.Segments[^1] == "events"
+                ? new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable)
+                : ApprovalResponse(request)));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.Add(2); h.EmitAdd(2);
+            await Pump(clock, () => goneAtRetry ? SentEvents(h).Any() : fake.AudienceCalls > 0);
+            await Tick(clock, 3);
+            if (goneAtRetry)
+            {
+                // A stale outbox retry observes the deletion before the next ID comparison.
+                fake.CensusIds = fake.Items.Values.Select(i => i.Id).ToArray();
+                fake.Items.TryRemove(Id(2), out _);
+                refuse = false;
+            }
+            clock.Advance(TimeSpan.FromSeconds(goneAtRetry ? 1220 : 1810));
+            await Pump(clock, () => h.Service.Snapshot.DroppedTotal == 1);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            Assert.NotEqual("channelDropped", h.Service.Snapshot.ErrorCode);
+            fake.AudienceAllowed = true;
+            fake.Add(3); h.EmitAdd(3);
+            await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("id").GetString() == Id(3)));
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
 }

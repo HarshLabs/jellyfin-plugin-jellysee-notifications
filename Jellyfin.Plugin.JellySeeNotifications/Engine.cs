@@ -85,12 +85,12 @@ public sealed class Engine
     }
     private void Retire(string eventId) { CancelNotice(eventId); journal.Commit(new Change { Kind = "retire", Key = eventId }); }
     internal Action<Notice>? AdditionLost { get; set; }
-    public void Drop(string eventId)
+    public void Drop(string eventId, bool loss = true)
     {
         var lost = State.Notices.GetValueOrDefault(eventId);
         CancelNotice(eventId);
         journal.Commit(new Change() { Kind = "retire", Key = eventId }, new() { Kind = "health", Health = State.Health with { Dropped = State.Health.Dropped + 1 } });
-        if (lost?.Op == "add") AdditionLost?.Invoke(lost);
+        if (loss && lost?.Op == "add") AdditionLost?.Invoke(lost);
     }
     public void Put(Notice notice)
     {
@@ -305,7 +305,7 @@ public sealed class Engine
                 var audience = Evaluate(n, failedAudiences, () => source.Audience(n.Id, description.Folders, now));
                 if (audience.Length == 0)
                 {
-                    if (Rules.AudienceExpired(n, now)) Drop(n.EventId);
+                    if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false);
                     else waitingAdds.Add(n.EventId);
                     continue;
                 }
@@ -379,7 +379,7 @@ public sealed class Engine
             try
             {
                 var audience = Evaluate(n, failedAudiences, () => source.Audience(null, n.Folders, now));
-                if (audience.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId); continue; }
+                if (audience.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false); continue; }
                 Put(n with { Stage = "outbox", ReadyAt = now, Audience = audience, At = source.AudienceEvaluatedAt(null, n.Folders, now) });
             }
             catch (LibraryPendingException) { WorkPending = true; }
@@ -424,9 +424,9 @@ public sealed class Engine
         if (!Rules.Stale(n.At, now)) return n;
         if (n.Op == "rmlibrary") { var freshLibrary = n with { At = now }; Put(freshLibrary); return freshLibrary; }
         var item = n.Op == "add" ? Evaluate(n, failedReads, () => source.Read(n.Id!, n.FirstSeenAt, now)) : null;
-        if (n.Op == "add" && item is null) { Drop(n.EventId); return null; }
+        if (n.Op == "add" && item is null) { Drop(n.EventId, loss: false); return null; }
         string[] audienceNow = Evaluate(n, failedAudiences, () => source.Audience(n.Op == "add" ? n.Id : null, n.Folders, now));
-        if (audienceNow.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId); return null; }
+        if (audienceNow.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false); return null; }
         var fresh = n with { At = source.AudienceEvaluatedAt(n.Op == "add" ? n.Id : null, n.Folders, now), Audience = audienceNow }; Put(fresh); return fresh;
     }
     internal void PruneSetups(IReadOnlySet<string> available)
