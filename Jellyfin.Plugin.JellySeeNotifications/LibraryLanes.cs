@@ -8,12 +8,14 @@ namespace Jellyfin.Plugin.JellySeeNotifications;
 internal sealed class LibraryPendingException : Exception;
 internal sealed class LibraryCallException : Exception;
 internal sealed record ItemSnapshot(Title Title, bool Ready, string? Series);
+internal readonly record struct ItemRead(ItemSnapshot? Item, long Finished);
 internal interface INotificationLibrary
 {
     ItemSnapshot? Read(string id, long queuedAt, long now);
     string[] Audience(string? id, string[] folders, long now);
     long AudienceEvaluatedAt(string id, long now) => now;
     long AudienceEvaluatedAt(string? id, string[] folders, long now) => id is null ? now : AudienceEvaluatedAt(id, now);
+    long? EvaluationStamp => null;
     void CancelRead(string id) { }
     void CancelAudience(string? id, string[] folders) { }
     bool ScanRunning { get; }
@@ -60,6 +62,7 @@ internal sealed class LibraryLane : IDisposable
     internal bool Stuck => active is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) >= r.Deadline;
     internal bool Stalled => active is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) > TimeSpan.FromMinutes(30);
     internal int Count => requests.Count;
+    internal long? LastFinished { get; private set; }
     // Called only by the processing loop. The old physical call retains its lane slot,
     // but its eventual result cannot be adopted by a new request for this key.
     internal void Forget(string key) => requests.Remove(key);
@@ -84,6 +87,7 @@ internal sealed class LibraryLane : IDisposable
     internal T Poll<T>(string key, Func<T> call, TimeSpan? deadline = null)
     {
         if (Volatile.Read(ref disposed) != 0) throw new LibraryCallException();
+        LastFinished = null;
         if (!requests.TryGetValue(key, out var r))
         {
             if (Stuck) throw new LibraryCallException();
@@ -112,6 +116,7 @@ internal sealed class LibraryLane : IDisposable
             throw new LibraryPendingException();
         }
         requests.Remove(key);
+        LastFinished = r.Finished;
         if (r.TimedOut != 0 || clock.GetElapsedTime(r.Started, r.Finished) >= r.Deadline) throw new LibraryCallException();
         return (T)r.Result.Task.GetAwaiter().GetResult()!;
     }
@@ -151,9 +156,12 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     private readonly LibraryLane repairs;
     internal bool AuditStuck => repairs.Stuck;
     // Only the processing loop accesses these bounded, short-lived immutable results.
-    private readonly Dictionary<string, (long At, ItemSnapshot? Item)> items = new(StringComparer.Ordinal);
+    // Completion time belongs to the worker, even when the loop collects a result much later.
+    private long? cachedStamp;
+    public long? EvaluationStamp => cachedStamp ?? Live.LastFinished;
+    private readonly Dictionary<string, (long At, long Finished, ItemSnapshot? Item)> items = new(StringComparer.Ordinal);
     private (long At, long? Slice, string[] Values)? users;
-    private readonly Dictionary<string, (long At, long EvaluatedAt, string[] Audience)> audiences = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (long At, long Finished, long EvaluatedAt, string[] Audience)> audiences = new(StringComparer.Ordinal);
     internal LibraryLanes(IJellyfinCompat compat, string key, TimeProvider clock, ITaskManager? tasks = null)
     {
         this.compat = compat; this.key = key; this.clock = clock; this.tasks = tasks;
@@ -198,17 +206,23 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         users = (sample.At, slice, sample.Values);
         return sample.Values;
     }
-    internal Task<AdminSnapshot> Admins(CancellationToken ct) => Live.CallAsync(() =>
+    internal Task<AdminSnapshot> Admins(CancellationToken ct)
     {
-        var hashes = compat.AdminUserHashes(key).ToImmutableArray();
-        return new AdminSnapshot(hashes, adapter?.SampleTime ?? clock.GetTimestamp());
-    }, ct);
+        long queued = clock.GetTimestamp();
+        return Live.CallAsync(() =>
+        {
+            var hashes = adapter?.AdminUserHashes(key, queued) ?? compat.AdminUserHashes(key);
+            return new AdminSnapshot(hashes.ToImmutableArray(), adapter?.SampleTime ?? clock.GetTimestamp());
+        }, ct);
+    }
     internal void NewSession() { adapter?.ResetRoster(); censusEpoch++; readEpoch++; Census.ForgetAll(); Live.ForgetAll(); repairs.ForgetAll(); items.Clear(); audiences.Clear(); users = null; }
     public ItemSnapshot? Read(string id, long queuedAt, long now)
     {
-        if (items.TryGetValue(id, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20)) return cached.Item;
+        if (items.TryGetValue(id, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20))
+        { cachedStamp = cached.Finished; return cached.Item; }
+        cachedStamp = null;
         var result = Live.Poll("item:" + id + ":" + readEpoch, () => Describe(id, now));
-        Remember(id, result);
+        Remember(id, new(result, Live.LastFinished!.Value));
         return result;
     }
     private ItemSnapshot? Describe(string id, long now)
@@ -218,13 +232,13 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         var t = compat.Describe(item, 0, 0);
         return new(t with { Folders = t.Folders.ToArray() }, compat.Ready(item, now, now), compat.Series(item));
     }
-    internal void Remember(string id, ItemSnapshot? result)
+    internal void Remember(string id, ItemRead read)
     {
         if (items.Count >= 2048) items.Remove(items.MinBy(p => p.Value.At).Key);
-        items[id] = (clock.GetTimestamp(), result);
+        items[id] = (clock.GetTimestamp(), read.Finished, read.Item);
     }
     // Census batches never occupy the live queue. Yield early on slow storage.
-    internal ItemSnapshot?[] ReadBatch(string pass, string[] ids, int start, int count, long now, bool audit = false)
+    internal ItemRead[] ReadBatch(string pass, string[] ids, int start, int count, long now, bool audit = false)
     {
         string request = "batch:" + pass + ":" + start;
         var lane = audit ? repairs : Census;
@@ -232,10 +246,11 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         return lane.Poll(request, () =>
         {
             long began = clock.GetTimestamp();
-            List<ItemSnapshot?> results = new(count);
+            List<ItemRead> results = new(count);
             for (int i = start; i < start + count; i++)
             {
-                results.Add(Describe(ids[i], now));
+                // A later title can hold the batch open across newer live failures.
+                results.Add(new(Describe(ids[i], now), clock.GetTimestamp()));
                 if (clock.GetElapsedTime(began) >= TimeSpan.FromSeconds(1)) break;
             }
             return results.ToArray();
@@ -256,18 +271,21 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     {
         string route = id is not null ? "id:" + id : "folders:" + string.Join(':', folders);
         CheckRoster();
-        if (audiences.TryGetValue(route, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromMinutes(20) && !Rules.Stale(cached.EvaluatedAt, now)) return cached.Audience;
+        if (audiences.TryGetValue(route, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromMinutes(20) && !Rules.Stale(cached.EvaluatedAt, now))
+        { cachedStamp = cached.Finished; return cached.Audience; }
+        cachedStamp = null;
         long queued = clock.GetTimestamp();
         var result = Live.Poll("audience:" + route + ":" + readEpoch, () =>
         {
             var item = id is null ? null : compat.Get(id);
-            string[] usersNow = id is not null && (item is null || !compat.IsTitle(item)) ? [] : compat.Audience(item, folders, key).ToArray();
+            string[] usersNow = id is not null && (item is null || !compat.IsTitle(item)) ? [] :
+                adapter?.Audience(item, folders, key, queued) ?? compat.Audience(item, folders, key).ToArray();
             long at = adapter != null && usersNow.Length > 0 ? adapter.SampleTime : clock.GetTimestamp();
             return (Users: usersNow, At: now + (long)Math.Floor(clock.GetElapsedTime(queued, at).TotalSeconds));
         });
         if (Rules.Stale(result.At, now) || adapter != null && userGeneration != adapter.Generation) throw new LibraryPendingException();
         if (audiences.Count >= 2048) audiences.Remove(audiences.MinBy(p => p.Value.At).Key);
-        audiences[route] = (clock.GetTimestamp(), result.At, result.Users); return result.Users;
+        audiences[route] = (clock.GetTimestamp(), Live.LastFinished!.Value, result.At, result.Users); return result.Users;
     }
     public long AudienceEvaluatedAt(string id, long now) => AudienceEvaluatedAt(id, [], now);
     public long AudienceEvaluatedAt(string? id, string[] folders, long now)

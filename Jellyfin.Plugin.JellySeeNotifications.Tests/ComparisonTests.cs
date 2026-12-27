@@ -9,6 +9,91 @@ namespace Jellyfin.Plugin.JellySeeNotifications.Tests;
 
 public sealed partial class ReliabilityTests
 {
+    [Fact] public async Task CachedComparisonReadCannotClearNewerLiveFailures()
+    {
+        using var temp = new TempDirectory(); using var journal = new Journal(temp.Path);
+        using var release = new ManualResetEventSlim();
+        var clock = new Clock();
+        var fake = new CompatFake { Failure = "metadata", BlockOp = "get", BlockedId = Id(3), Block = release };
+        fake.Add(1); fake.Add(3);
+        using var lanes = new LibraryLanes(fake, "key", clock);
+        var engine = new Engine(journal, lanes, "key", clock);
+        string[] ids = [Id(1), Id(3)];
+        try
+        {
+            // The first title is complete while the second still holds the comparison open.
+            Assert.Throws<LibraryPendingException>(() => lanes.ReadBatch("pass", ids, 0, 2, 1500));
+            await Until(() => fake.Entered != 0);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            foreach (int number in new[] { 2, 6 })
+            {
+                var notice = Event(number) with { Id = Id(number), FirstSeenAt = 100 };
+                engine.Put(notice);
+                await Assert.ThrowsAsync<IOException>(() => Poll(() => engine.Freshen(notice, 1501)));
+            }
+            Assert.Equal(clock.TimestampFrequency, engine.EvaluationFailure);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            release.Set();
+            await Poll(() => lanes.Remember(ids[0], lanes.ReadBatch("pass", ids, 0, 2, 1502)[0]));
+            var discovered = Event(1) with { Id = ids[0], FirstSeenAt = 100 };
+            engine.Put(discovered);
+            await Poll(() => Assert.NotNull(engine.Freshen(discovered, 1502)));
+            Assert.Single(fake.Reads, id => id == ids[0]);
+            Assert.Equal(clock.TimestampFrequency, engine.EvaluationFailure);
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact] public async Task DailyRepairSuccessDoesNotClearLiveReadFailures()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        // 144 titles make one audit read due every ten minutes.
+        for (int i = 100; i < 244; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.Reads.Clear(); fake.Failure = "metadata";
+            fake.Add(2); h.EmitAdd(2);
+            fake.Add(6); h.EmitAdd(6);
+            await Pump(clock, () => h.Service.Snapshot.RequiredFailureStamp != null);
+            long since = h.Service.Snapshot.RequiredFailureStamp!.Value;
+            await AdvanceTo(clock, h, since, 660);
+            Assert.Single(fake.Reads);
+            Assert.Equal(since, h.Service.Snapshot.RequiredFailureStamp);
+            Assert.Equal("not", h.Service.Health().Health);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task CancelledMetadataReadDoesNotPinRepairsOrUpdates(bool audit)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        fake.Add(1); fake.Add(2);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            await Tick(clock);
+            fake.Reads.Clear(); fake.CancelLookup = true; fake.Failure = "metadata";
+            // At noon the two-title daily audit starts with title 2.
+            if (audit) clock.Advance(TimeSpan.FromDays(1));
+            else h.EmitUpdate(2);
+            await Pump(clock, () => fake.LookupFailures > 0);
+            await Tick(clock, 30);
+            Assert.Equal(1, fake.LookupFailures);
+            if (audit) Assert.Contains(Id(1), fake.Reads);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            Assert.Null(h.Service.Snapshot.RequiredFailureStamp);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
     [Fact] public async Task UnresolvedPhysicalFoldersCannotProveEmptyMembership()
     {
         var folder = new CollectionFolder { Id = Guid.ParseExact(Id(8), "N"), PhysicalFolderIds = [] };
@@ -20,7 +105,8 @@ public sealed partial class ReliabilityTests
         await Poll(() => Assert.Empty(lanes.Ids(Id(8))));
     }
 
-    [Fact] public async Task InventoryFailureBreaksEmptyConfirmation()
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task InventoryFailureBreaksEmptyConfirmation(bool cancelled)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         var fake = new CompatFake { Libraries = [FixtureLibrary(0)] };
@@ -33,7 +119,7 @@ public sealed partial class ReliabilityTests
             fake.Libraries = [];
             async Task NextPoll(bool fail)
             {
-                int count = fake.Polls; fake.FailInventory = fail;
+                int count = fake.Polls; fake.CancelLookup = cancelled; fake.FailInventory = fail;
                 clock.Advance(TimeSpan.FromSeconds(121));
                 await Pump(clock, () => fake.Polls > count);
                 await Tick(clock, 10);
@@ -449,12 +535,14 @@ public sealed partial class ReliabilityTests
         finally { await h.Service.StopAsync(default); }
     }
 
-    [Fact] public async Task FailedComparisonOnlyRetriesItsLibraryAtInventory()
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task FailedComparisonOnlyRetriesItsLibraryAtInventory(bool cancelled)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         bool broken = true;
         var fake = new CompatFake { Libraries = [FixtureLibrary(0), new(Identity.Hash("other"), Id(9), [], true, true)],
-            Membership = id => id == Id(9) && broken ? throw new IOException() : [] };
+            Membership = id => id == Id(9) && broken
+                ? throw (cancelled ? new OperationCanceledException() : new IOException()) : [] };
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
         await h.Service.StartAsync(default);
         try

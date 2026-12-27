@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.2.0.0
+
+- Compare library IDs every fifteen minutes and check missing titles before
+  reporting a removal. Retry a failed comparison at the next inventory for
+  that library alone.
+- Keep existing titles silent when you add a library or folder. Wait for
+  a successful Jellyfin scan before treating a new, empty library as indexed.
+- Group repeated metadata updates so additions and removals keep their place.
+  Check for missed updates throughout the day on a separate worker.
+- On Jellyfin 10.11, check the affected libraries when a series or season
+  disappears. Playlist and collection edits no longer trigger library scans.
+- Jellyfin 10.11 uses 1.2.0.0 and Jellyfin 12 uses 1.2.0.1.
+
+## 1.1.2.0
+
+- Send alerts again on Jellyfin 10.11.9 and later. Jellyfin renamed the call
+  that lists users, so 1.1.1 loaded there, sent nothing and still reported
+  healthy.
+- Load on Jellyfin 10.11.0 to 10.11.7, where 1.1.1 was marked NotSupported.
+- Local health now flags persistent user or access lookup failures, two
+  consecutive setup password rejections, lost relay contact, an invalid
+  relay address and additions still awaiting evaluation after twenty minutes.
+- Warn administrators when lookups keep failing, Jellyfin hangs or relay
+  contact is lost. The last verified administrator list is kept for up to an
+  hour, so the warning still has recipients.
+- Do not count a single title whose alert cannot be evaluated, one missed
+  contact or a first indexing pass that keeps making progress as an outage.
+- Keep sending during large imports. Titles waiting together share one user
+  lookup, and finished item reads no longer block it.
+- Jellyfin 10.11 uses 1.1.2.0; Jellyfin 12 uses 1.1.2.1.
+
 ## 1.1.1.0
 
 - Never let an older copy of the plugin take over again. On Windows, Jellyfin

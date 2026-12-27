@@ -73,11 +73,12 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     internal void StopRoster() => users.OnUserUpdated -= UserUpdated;
     private void UserUpdated(object? sender, EventArgs args) => ResetRoster();
     internal void ResetRoster() => Interlocked.Increment(ref generation);
-    private User[] BoundedUsers()
+    // Only the ID table can use a timed sample. Policy changes need not raise an event.
+    private User[] BoundedUsers(long? queued = null)
     {
         long version = Generation;
         if (clock != null && roster is { } sample && sample.Generation == version &&
-            clock.GetElapsedTime(sample.At) < TimeSpan.FromSeconds(20)) return sample.Users;
+            (queued is long start ? sample.At >= start : clock.GetElapsedTime(sample.At) < TimeSpan.FromSeconds(20))) return sample.Users;
         long at = clock?.GetTimestamp() ?? 0;
         var result = Enumerate.Value(users).Take(Wire.MaxUsers + 1).ToArray();
         if (result.Length > Wire.MaxUsers) throw new TooManyUsersException();
@@ -86,13 +87,16 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         return result;
     }
     public string[] Users(string serverKey) => BoundedUsers().Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).ToArray();
-    public string[] AdminUserHashes(string serverKey) => BoundedUsers().Where(u => !u.HasPermission(PermissionKind.IsDisabled) && u.HasPermission(PermissionKind.IsAdministrator)).Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).Take(65).ToArray();
-    public string[] Audience(BaseItem? item, string[] folders, string key)
+    public string[] AdminUserHashes(string serverKey) => AdminUserHashes(serverKey, clock?.GetTimestamp() ?? 0);
+    internal string[] AdminUserHashes(string serverKey, long queued) => BoundedUsers(queued).Where(u => !u.HasPermission(PermissionKind.IsDisabled) && u.HasPermission(PermissionKind.IsAdministrator)).Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).Take(65).ToArray();
+    public string[] Audience(BaseItem? item, string[] folders, string key) =>
+        Audience(item, folders, key, clock?.GetTimestamp() ?? 0);
+    internal string[] Audience(BaseItem? item, string[] folders, string key, long queued)
     {
         var routes = item is not null ? library.GetCollectionFolders(item).OfType<CollectionFolder>().ToArray() :
             folders.Select(Get).OfType<CollectionFolder>().ToArray();
         // No independent folder allowlist/blocklist predicate: Jellyfin defines precedence.
-        return BoundedUsers().Where(u => !u.HasPermission(PermissionKind.IsDisabled) &&
+        return BoundedUsers(queued).Where(u => !u.HasPermission(PermissionKind.IsDisabled) &&
             (item is null || item.IsVisibleStandalone(u)) && routes.Any(f => f.IsVisible(u)))
             .Select(u => Identity.UserHash(key, u.Id)).Order(StringComparer.Ordinal).ToArray();
     }
