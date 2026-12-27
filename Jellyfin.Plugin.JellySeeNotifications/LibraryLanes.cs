@@ -14,6 +14,7 @@ internal interface INotificationLibrary
     string[] Audience(string? id, string[] folders, long now);
     long AudienceEvaluatedAt(string id, long now) => now;
     long AudienceEvaluatedAt(string? id, string[] folders, long now) => id is null ? now : AudienceEvaluatedAt(id, now);
+    long? EvaluationStamp => null;
     void CancelRead(string id) { }
     void CancelAudience(string? id, string[] folders) { }
     bool ScanRunning { get; }
@@ -60,6 +61,7 @@ internal sealed class LibraryLane : IDisposable
     internal bool Stuck => active is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) >= r.Deadline;
     internal bool Stalled => active is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) > TimeSpan.FromMinutes(30);
     internal int Count => requests.Count;
+    internal long? LastFinished { get; private set; }
     // Called only by the processing loop. The old physical call retains its lane slot,
     // but its eventual result cannot be adopted by a new request for this key.
     internal void Forget(string key) => requests.Remove(key);
@@ -84,6 +86,7 @@ internal sealed class LibraryLane : IDisposable
     internal T Poll<T>(string key, Func<T> call, TimeSpan? deadline = null)
     {
         if (Volatile.Read(ref disposed) != 0) throw new LibraryCallException();
+        LastFinished = null;
         if (!requests.TryGetValue(key, out var r))
         {
             if (Stuck) throw new LibraryCallException();
@@ -112,6 +115,7 @@ internal sealed class LibraryLane : IDisposable
             throw new LibraryPendingException();
         }
         requests.Remove(key);
+        LastFinished = r.Finished;
         if (r.TimedOut != 0 || clock.GetElapsedTime(r.Started, r.Finished) >= r.Deadline) throw new LibraryCallException();
         return (T)r.Result.Task.GetAwaiter().GetResult()!;
     }
@@ -148,9 +152,12 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     internal readonly LibraryLane Census;
     internal readonly LibraryLane Live;
     // Only the processing loop accesses these bounded, short-lived immutable results.
-    private readonly Dictionary<string, (long At, ItemSnapshot? Item)> items = new(StringComparer.Ordinal);
+    // Completion time belongs to the worker, even when the loop collects a result much later.
+    private long? cachedStamp;
+    public long? EvaluationStamp => cachedStamp ?? Live.LastFinished;
+    private readonly Dictionary<string, (long At, long Finished, ItemSnapshot? Item)> items = new(StringComparer.Ordinal);
     private (long At, long? Slice, string[] Values)? users;
-    private readonly Dictionary<string, (long At, long EvaluatedAt, string[] Audience)> audiences = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (long At, long Finished, long EvaluatedAt, string[] Audience)> audiences = new(StringComparer.Ordinal);
     internal LibraryLanes(IJellyfinCompat compat, string key, TimeProvider clock, ITaskManager? tasks = null)
     {
         this.compat = compat; this.key = key; this.clock = clock; this.tasks = tasks;
@@ -206,7 +213,9 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     internal void NewSession() { adapter?.ResetRoster(); censusEpoch++; readEpoch++; Census.ForgetAll(); Live.ForgetAll(); items.Clear(); audiences.Clear(); users = null; }
     public ItemSnapshot? Read(string id, long queuedAt, long now)
     {
-        if (items.TryGetValue(id, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20)) return cached.Item;
+        if (items.TryGetValue(id, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20))
+        { cachedStamp = cached.Finished; return cached.Item; }
+        cachedStamp = null;
         var result = Live.Poll("item:" + id + ":" + readEpoch, () =>
         {
             var item = compat.Get(id);
@@ -215,7 +224,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
             return new ItemSnapshot(t with { Folders = t.Folders.ToArray() }, compat.Ready(item, now, now), compat.Series(item));
         });
         if (items.Count >= 2048) items.Remove(items.MinBy(p => p.Value.At).Key);
-        items[id] = (clock.GetTimestamp(), result); return result;
+        items[id] = (clock.GetTimestamp(), Live.LastFinished!.Value, result); return result;
     }
     internal void Invalidate(string id)
     {
@@ -232,7 +241,9 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     {
         string route = id is not null ? "id:" + id : "folders:" + string.Join(':', folders);
         CheckRoster();
-        if (audiences.TryGetValue(route, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromMinutes(20) && !Rules.Stale(cached.EvaluatedAt, now)) return cached.Audience;
+        if (audiences.TryGetValue(route, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromMinutes(20) && !Rules.Stale(cached.EvaluatedAt, now))
+        { cachedStamp = cached.Finished; return cached.Audience; }
+        cachedStamp = null;
         long queued = clock.GetTimestamp();
         var result = Live.Poll("audience:" + route + ":" + readEpoch, () =>
         {
@@ -244,7 +255,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         });
         if (Rules.Stale(result.At, now) || adapter != null && userGeneration != adapter.Generation) throw new LibraryPendingException();
         if (audiences.Count >= 2048) audiences.Remove(audiences.MinBy(p => p.Value.At).Key);
-        audiences[route] = (clock.GetTimestamp(), result.At, result.Users); return result.Users;
+        audiences[route] = (clock.GetTimestamp(), Live.LastFinished!.Value, result.At, result.Users); return result.Users;
     }
     public long AudienceEvaluatedAt(string id, long now) => AudienceEvaluatedAt(id, [], now);
     public long AudienceEvaluatedAt(string? id, string[] folders, long now)

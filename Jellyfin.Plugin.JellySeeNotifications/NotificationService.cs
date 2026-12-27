@@ -298,7 +298,7 @@ public sealed class NotificationService : BackgroundService
     {
         PersistClockCorrection(journal);
         lanes.NewSession();
-        var engine = new Engine(journal, lanes, Identity.ServerKey(host.SystemId), timeProvider);
+        var engine = new Engine(journal, lanes, Identity.ServerKey(host.SystemId), timeProvider, ct);
         SetError(journal.RecoveredCorruption ? "stateRecovered" : "none");
         Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
         storageOpened.TrySetResult();
@@ -366,7 +366,7 @@ public sealed class NotificationService : BackgroundService
                 catch (LibraryPendingException) { rosterPending = true; }
                 catch (TooManyUsersException) { SetError("tooManyUsers"); }
                 catch (LibraryCallException) { Uncover("requiredCallTimeout"); }
-                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException or StatePersistenceException))
+                catch (Exception ex) when (engine.LookupFailed(ex))
                 {
                     if (rosterFailure is null) diagnostics.Record("adapterUnavailable");
                     rosterFailure ??= Mono;
@@ -486,7 +486,7 @@ public sealed class NotificationService : BackgroundService
                         inventoryAt = Mono;
                     }
                     catch (LibraryPendingException) { }
-                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
+                    catch (Exception ex) when (engine.LookupFailed(ex)) { inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
                 }
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
                 if (scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)
@@ -540,7 +540,7 @@ public sealed class NotificationService : BackgroundService
                         }
                     }
                     catch (LibraryPendingException) { }
-                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException))
+                    catch (Exception ex) when (engine.LookupFailed(ex))
                     { Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id); scan = null; }
                 }
                 if ((Due(readyAt, 30) || readyRequested) && engine.BudgetAvailable())
@@ -696,7 +696,7 @@ public sealed class NotificationService : BackgroundService
                                 try { if (engine.Freshen(n, now) is { } evaluated) fresh.Add(evaluated); }
                                 catch (LibraryPendingException) { }
                                 catch (LibraryCallException) { Uncover("requiredCallTimeout"); }
-                                catch (Exception ex) when (ex is not (TooManyUsersException or OperationCanceledException or OutOfMemoryException or StatePersistenceException)) { SetError("itemEvaluationFailed"); }
+                                catch (Exception ex) when (ex is not TooManyUsersException && engine.LookupFailed(ex)) { SetError("itemEvaluationFailed"); }
                             }
                             long handoffAt = Now;
                             for (int i = fresh.Count - 1; i >= 0; i--)
@@ -736,13 +736,13 @@ public sealed class NotificationService : BackgroundService
                 if (oldestId != oldest.EventId) { oldestStamp = observed; oldestId = oldest.EventId; }
             }
             var evaluationFailure = engine.EvaluationFailure;
-            if (error == "itemEvaluationFailed" && evaluationFailure == null) SetError("none");
+            if (error == "itemEvaluationFailed" && !engine.HasEvaluationFailures) SetError("none");
             long? requiredFailure = rosterFailure is long r && evaluationFailure is long e ? Math.Min(r, e) : rosterFailure ?? evaluationFailure;
             var pendingAdd = engine.OldestPendingAlert(Now);
             long? additionStamp = pendingAdd == null ? null : Mono - Math.Clamp(Now - pendingAdd.FirstSeenAt, 0, 86400) * timeProvider.TimestampFrequency;
             string cause = error;
             if (cause is "none" or "itemEvaluationFailed")
-                cause = rosterFailure != null ? "adapterUnavailable" : evaluationFailure != null ? "itemEvaluationFailed" : "none";
+                cause = rosterFailure != null ? "adapterUnavailable" : engine.HasEvaluationFailures ? "itemEvaluationFailed" : "none";
             var before = Volatile.Read(ref snapshot);
             Volatile.Write(ref snapshot, before with { SetupHash = setupHash, ProgressStamp = Mono, ErrorCode = cause, RequiredFailureStamp = requiredFailure, OldestAdditionStamp = additionStamp, StorageUnavailable = false, RestartRequired = false, OutboxDepth = outbox, OldestReadyStamp = oldestStamp, UncoveredStamp = uncoveredStamp,
                 Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, TooManyUsers = tooManyUsers, IndexCount = journal.State.Index.Count, StateBytes = journal.DiskBytes,

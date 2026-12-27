@@ -10,7 +10,7 @@ public sealed class Engine
     private readonly INotificationLibrary source;
     private readonly string serverKey;
     public Engine(Journal journal, IJellyfinCompat compat, string serverKey) : this(journal, new DirectLibrary(compat, serverKey), serverKey) { }
-    internal Engine(Journal journal, INotificationLibrary source, string serverKey, TimeProvider? clock = null) { this.clock = clock ?? TimeProvider.System; this.journal = journal; this.source = source; this.serverKey = serverKey; }
+    internal Engine(Journal journal, INotificationLibrary source, string serverKey, TimeProvider? clock = null, CancellationToken stopping = default) { this.stopping = stopping; this.clock = clock ?? TimeProvider.System; this.journal = journal; this.source = source; this.serverKey = serverKey; }
     internal Func<bool> BudgetAvailable { get; set; } = () => true;
     internal bool WorkPending { get; private set; }
     internal void ResetPendingWork() => WorkPending = false;
@@ -31,40 +31,59 @@ public sealed class Engine
             Rules.Audible(n, now) && !waitingAdds.Contains(n.EventId)).MinBy(n => n.FirstSeenAt);
 
     private readonly TimeProvider clock;
-    // A success proves that kind of evaluation works. Keep failures by notice
-    // only so retiring work can end a streak even without another evaluation.
-    private readonly Dictionary<string, long> failedReads = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, long> failedAudiences = new(StringComparer.Ordinal);
+    private readonly CancellationToken stopping;
+    internal bool LookupFailed(Exception ex) => ex is not (StatePersistenceException or OutOfMemoryException)
+        && (ex is not OperationCanceledException || !stopping.IsCancellationRequested);
+
+    private readonly FailureStreak failedReads = new();
+    private readonly FailureStreak failedAudiences = new();
+    private sealed class FailureStreak
+    {
+        private readonly Dictionary<string, long> failures = new(StringComparer.Ordinal);
+        private long lastSuccess = long.MinValue;
+        internal bool Any => failures.Count != 0;
+
+        internal void Failed(string id, long stamp)
+        {
+            if (stamp >= lastSuccess) failures.TryAdd(id, stamp);
+        }
+
+        internal void Succeeded(long stamp)
+        {
+            // A cached or late-collected sample cannot end a newer failure.
+            if (stamp <= lastSuccess) return;
+            lastSuccess = stamp;
+            foreach (var (id, since) in failures)
+                if (since < stamp) failures.Remove(id);
+        }
+
+        internal long? Since(State state)
+        {
+            foreach (string id in failures.Keys)
+                if (!state.Notices.ContainsKey(id)) failures.Remove(id);
+            return failures.Count >= 2 ? failures.Values.Min() : null;
+        }
+    }
+    internal bool HasEvaluationFailures => failedReads.Any || failedAudiences.Any;
     internal long? EvaluationFailure
     {
         get
         {
-            long? oldest = null;
-            Include(failedReads);
-            Include(failedAudiences);
-            return oldest;
-
-            void Include(Dictionary<string, long> failures)
-            {
-                foreach (var (id, stamp) in failures)
-                {
-                    if (!State.Notices.ContainsKey(id)) failures.Remove(id);
-                    else if (oldest is null || stamp < oldest) oldest = stamp;
-                }
-            }
+            long? reads = failedReads.Since(State), audiences = failedAudiences.Since(State);
+            return reads is long r && audiences is long a ? Math.Min(r, a) : reads ?? audiences;
         }
     }
-    private T Evaluate<T>(Notice notice, Dictionary<string, long> failures, Func<T> read)
+    private T Evaluate<T>(Notice notice, FailureStreak failures, Func<T> read)
     {
         try
         {
             T result = read();
-            failures.Clear();
+            failures.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp());
             return result;
         }
-        catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException or OperationCanceledException or OutOfMemoryException or StatePersistenceException))
+        catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException) && LookupFailed(ex))
         {
-            failures.TryAdd(notice.EventId, clock.GetTimestamp());
+            failures.Failed(notice.EventId, source.EvaluationStamp ?? clock.GetTimestamp());
             throw;
         }
     }
@@ -186,7 +205,7 @@ public sealed class Engine
                 if (batch.Count == 100) { journal.Commit(batch.ToArray()); batch.Clear(); }
             }
             catch (LibraryPendingException) { WorkPending = true; }
-            catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { error?.Invoke("itemEvaluationFailed"); }
+            catch (Exception ex) when (LookupFailed(ex)) { error?.Invoke("itemEvaluationFailed"); }
         }
         if (batch.Count != 0) journal.Commit(batch.ToArray());
     }
@@ -312,7 +331,7 @@ public sealed class Engine
             }
             catch (LibraryCallException) { error("requiredCallTimeout"); }
             catch (TooManyUsersException) { error("tooManyUsers"); return; }
-            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or StatePersistenceException)) { error("itemEvaluationFailed"); }
+            catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
         }
     }
     public void AdvanceRemovals(long now, Action<string> error)
@@ -359,7 +378,7 @@ public sealed class Engine
             catch (LibraryPendingException) { WorkPending = true; }
             catch (LibraryCallException) { error("requiredCallTimeout"); }
             catch (TooManyUsersException) { error("tooManyUsers"); return; }
-            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or StatePersistenceException)) { error("itemEvaluationFailed"); }
+            catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
         }
         foreach (var n in State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n) && now >= n.QueuedAt + 600).ToArray())
         {
@@ -379,7 +398,7 @@ public sealed class Engine
             catch (LibraryPendingException) { WorkPending = true; }
             catch (LibraryCallException) { error("requiredCallTimeout"); }
             catch (TooManyUsersException) { error("tooManyUsers"); return; }
-            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or StatePersistenceException)) { error("itemEvaluationFailed"); }
+            catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
         }
     }
     private Notice Oldest(bool outbox) => State.Notices.Values.Where(n => (n.Stage == "outbox") == outbox)
@@ -472,12 +491,12 @@ public sealed class Engine
             try
             {
                 var audience = source.Audience(id, [], now);
-                failedAudiences.Clear();
+                failedAudiences.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp());
                 long at = source.AudienceEvaluatedAt(id, now);
                 foreach (var user in audience) cursor.Proofs[user] = Math.Max(cursor.Proofs.GetValueOrDefault(user), at);
             }
             catch (LibraryPendingException) { cursor.Pending.Enqueue(id); }
-            catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { /* Unknown entitlement grants nothing. */ }
+            catch (Exception ex) when (LookupFailed(ex)) { /* Unknown entitlement grants nothing. */ }
         }
         int queued = cursor.Pending.Count;
         for (int i = 0; i < queued && BudgetAvailable(); i++) Evaluate(cursor.Pending.Dequeue());
