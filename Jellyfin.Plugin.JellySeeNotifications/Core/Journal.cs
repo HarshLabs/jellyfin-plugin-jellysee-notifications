@@ -16,6 +16,7 @@ public sealed class Journal : IDisposable
     private readonly StateIoWorker io;
     private FileStream? writer;
     private long operations;
+    private long snapshotBytes;
     public State State { get; private set; } = new();
     public bool RecoveredCorruption { get; private set; }
     public long DiskBytes
@@ -135,7 +136,8 @@ public sealed class Journal : IDisposable
     private static void WriteLine(FileStream output, byte[] bytes) { output.Write(bytes); output.WriteByte((byte)'\n'); }
     private void Load(StateDirectory source)
     {
-        io.AllowTransfer(Math.Min(MaxFile, source.Length("snapshot.bin")) + Math.Min(MaxFile, source.Length("journal.ndjson")));
+        snapshotBytes = Math.Min(MaxFile, source.Length("snapshot.bin"));
+        io.AllowTransfer(snapshotBytes + Math.Min(MaxFile, source.Length("journal.ndjson")));
         using var snapshot = source.Read("snapshot.bin");
         if (snapshot is not null)
         {
@@ -260,7 +262,8 @@ public sealed class Journal : IDisposable
     }
     private void CompactCore()
     {
-        io.AllowTransfer(Math.Min(MaxFile, files.Length("snapshot.bin")) + (writer?.Length ?? 0));
+        // The old destination is replaced without inspecting or opening it.
+        io.AllowTransfer(snapshotBytes + (writer?.Length ?? 0));
         State.ValidateInvariants();
         var temp = files.Create("snapshot.tmp");
         var overflow = new List<Change>();
@@ -323,6 +326,7 @@ public sealed class Journal : IDisposable
                 writer.Flush(true);
             }
             files.Replace(temp.Name, output, "snapshot.bin");
+            snapshotBytes = output.Length;
         }
         finally
         {
