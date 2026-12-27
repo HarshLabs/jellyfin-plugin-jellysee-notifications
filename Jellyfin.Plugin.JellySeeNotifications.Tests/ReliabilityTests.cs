@@ -2834,7 +2834,7 @@ public sealed partial class ReliabilityTests
         internal ServiceHarness(string path, Clock clock, PluginConfiguration config, Func<(string Directory, string Root)>? paths = null,
             Func<TimeSpan, CancellationToken, Task>? retry = null, RecordingLog? logger = null,
             Func<string, string, CancellationToken, StateOwnership, Journal>? factory = null, CompatFake? compat = null,
-            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null, IJellyfinCompat? adapter = null)
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null, IJellyfinCompat? adapter = null, Plugin? plugin = null)
         {
             Config = config; Compat = compat ?? new CompatFake();
             Relay = new RelayClient(new Handler(async (request, ct) =>
@@ -2858,7 +2858,7 @@ public sealed partial class ReliabilityTests
                 if (method.Name == "remove_ItemUpdated") Updated -= (EventHandler<ItemChangeEventArgs>)args![0]!;
                 return null;
             }), adapter ?? Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
-                () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
+                () => plugin?.Configuration ?? config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
         }
         public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3))); Relay.Dispose(); }
     }

@@ -29,6 +29,18 @@ public sealed class NotificationService : BackgroundService
     private readonly DiagnosticsRing diagnostics;
     private readonly HeartbeatLimiter limiter;
     private readonly RelayHealth relayHealth;
+    // Serialize only the start of a request with configuration publication.
+    // Never wait for an HTTP response while holding the lock.
+    private Task<SendResult>? StartPost(PluginConfiguration expected, string secret, string route, byte[] body, IEnumerable<string> ids, CancellationToken ct)
+    {
+        lock (Plugin.Handoff)
+        {
+            var current = configuration();
+            if (!ReferenceEquals(current, expected) || !current.Active || current.RelayOrigin != RelayClient.Origin ||
+                (route == "heartbeat" ? current.Secret != secret : !Credentials.Available(current, WallNow).ContainsKey(Identity.Hash(secret)))) return null;
+            return relay.Post(current.RelayOrigin, Identity.ServerKey(host.SystemId), secret, route, body, ids, ct);
+        }
+    }
     private void RecordExchange(string hash, string route, SendResult result)
     {
         if (hash == Identity.Hash(configuration().Secret) && relayHealth.Record(hash, route, result))
@@ -279,13 +291,13 @@ public sealed class NotificationService : BackgroundService
     public HealthResponse Health()
     {
         var config = configuration(); var s = CurrentSnapshot();
-        return new(config.Enabled && config.RelayOrigin == RelayClient.Origin && !string.IsNullOrWhiteSpace(config.Secret) && s.SetupHash == Identity.Hash(config.Secret) && Heartbeat.Healthy(s, timeProvider, lanes.Stuck) ? "healthy" : "not", Identity.Hash(config.Secret));
+        return new(config.Active && config.RelayOrigin == RelayClient.Origin && s.SetupHash == Identity.Hash(config.Secret) && Heartbeat.Healthy(s, timeProvider, lanes.Stuck) ? "healthy" : "not", Identity.Hash(config.Secret));
     }
     public object Diagnostics() => new { status = Snapshot, health = Health().Health, causes = diagnostics.Read() };
     public async Task<bool> Bind(string registration, string profile, string userHash, CancellationToken ct)
     {
         var config = configuration();
-        if (!config.Enabled || config.Secret.Length == 0 || !Identity.IsId(registration) || !Binding.ValidProfile(profile)) return false;
+        if (!config.Active || !Identity.IsId(registration) || !Binding.ValidProfile(profile)) return false;
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (bindGate)
         {
@@ -368,7 +380,7 @@ public sealed class NotificationService : BackgroundService
                 string state = Identity.Hash(config.Secret) + ":" + s.RestartRequired + ":" + s.StorageUnavailable + ":" + lanes.Stuck;
                 bool scheduled = lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(retry ? 5 : 10);
                 bool transition = state != lastState && (lastAttempt is null || timeProvider.GetElapsedTime(lastAttempt.Value) >= TimeSpan.FromMinutes(5));
-                if (config.Enabled && config.RelayOrigin == RelayClient.Origin && config.Secret.Length != 0 && (scheduled || transition) && limiter.TryAcquire())
+                if (config.Active && config.RelayOrigin == RelayClient.Origin && (scheduled || transition) && limiter.TryAcquire())
                 {
                     lastAttempt = Mono; lastState = state;
                     try
@@ -394,7 +406,9 @@ public sealed class NotificationService : BackgroundService
                     var bindings = s.Bindings.Where(b => b.SetupHash == hash).ToArray();
                     var report = bindings.Skip(offset).Take(32).ToArray();
                     byte[] body = Heartbeat.Encode(host.SystemId, s with { ErrorCode = lanes.Stalled ? "jellyfinStalled" : lanes.Stuck ? "libraryStalled" : s.ErrorCode }, timeProvider, lanes.Stuck, report);
-                    var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), config.Secret, "heartbeat", body, [], ct);
+                    var post = StartPost(config, config.Secret, "heartbeat", body, [], ct);
+                    if (post == null) { lastAttempt = null; continue; }
+                    var result = await post;
                     retry = !result.Success;
                     RecordExchange(hash, "heartbeat", result);
                     if (result.Success) { offset = bindings.Length == 0 ? 0 : (offset + report.Length) % bindings.Length; Interlocked.Exchange(ref reportedDroppedTotal, s.DroppedTotal); }
@@ -493,8 +507,9 @@ public sealed class NotificationService : BackgroundService
             engine.BudgetAvailable = () => timeProvider.GetElapsedTime(slice) < TimeSpan.FromSeconds(2);
             long now = Now; var config = configuration();
             var credentials = Credentials.Available(config, WallNow);
-            engine.PruneSetups(credentials.Keys.ToHashSet(StringComparer.Ordinal));
-            bool configured = config.Enabled && !string.IsNullOrWhiteSpace(config.Secret);
+            bool configured = config.Active;
+            if (configured || !config.ReadFailed && credentials.Count > 0)
+                engine.PruneSetups(credentials.Keys.ToHashSet(StringComparer.Ordinal));
             string stamp = Identity.Hash(config.Enabled + ":" + config.RelayOrigin + ":" + config.Secret);
             void Uncover(string cause, string? folder = null)
             {
@@ -948,10 +963,12 @@ public sealed class NotificationService : BackgroundService
                 {
                     var report = bindingGroup.Take(64).ToArray();
                     byte[] body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { v = 3, server = host.SystemId, bindings = report.Select(b => new { registration = b.Registration, profile = b.Profile, userHash = b.UserHash }) });
+                    var post = StartPost(config, credentials[bindingGroup.Key], "bindings", body, [], ct);
+                    if (post == null) return;
                     sentAt.Enqueue(Mono); bindingSentAt.Enqueue(Mono); schedules[bindingGroup.Key].LastAttempt = Mono;
                     foreach (var b in report) bindingReportOrder[ReportKey(b)] = ++reportOrder;
                     long reportStarted = Mono;
-                    var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), credentials[bindingGroup.Key], "bindings", body, [], ct);
+                    var result = await post;
                     RecordExchange(bindingGroup.Key, "bindings", result);
                     // Network waiting consumes the HTTP deadline, not the loop's bounded processing budget.
                     slice += Mono - reportStarted;
@@ -971,8 +988,8 @@ public sealed class NotificationService : BackgroundService
                         }
                         bool candidate = candidates.Remove(b.Key);
                         var currentConfig = configuration();
-                        bool currentSetup = currentConfig.Enabled && Identity.Hash(currentConfig.Secret) == b.SetupHash;
-                        bool accepted = result.Success && result.Accepted.Contains(b.Registration) && currentConfig.Enabled
+                        bool currentSetup = currentConfig.Active && Identity.Hash(currentConfig.Secret) == b.SetupHash;
+                        bool accepted = result.Success && result.Accepted.Contains(b.Registration) && currentConfig.Active
                             && (candidate ? currentSetup : Credentials.Available(currentConfig, WallNow).ContainsKey(b.SetupHash));
                         if (candidate && accepted)
                         {
@@ -1036,11 +1053,13 @@ public sealed class NotificationService : BackgroundService
                             if (PrepareBatch(engine, schedule, pending, group.Key, now) is { } batch &&
                                 accessGeneration == lanes.Generation)
                             {
+                                var post = StartPost(config, credentials[group.Key], "events", batch.Body, batch.Events.Select(n => n.EventId), ct);
+                                if (post == null) return;
                                 rosterFailure = null;
                                 sentAt.Enqueue(Mono); schedule.LastAttempt = Mono;
                                 eventSentAt.Enqueue(Mono);
                                 batchStarted.Remove(group.Key);
-                                var result = await relay.Post(config.RelayOrigin, Identity.ServerKey(host.SystemId), credentials[group.Key], "events", batch.Body, batch.Events.Select(n => n.EventId), ct);
+                                var result = await post;
                                 RecordExchange(group.Key, "events", result);
                                 if (result.Success)
                                 {

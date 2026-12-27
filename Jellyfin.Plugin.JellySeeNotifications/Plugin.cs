@@ -12,7 +12,10 @@ namespace Jellyfin.Plugin.JellySeeNotifications;
 public sealed class PluginConfiguration : BasePluginConfiguration
 {
     public bool Enabled { get; set; }
-    public string Secret { get; set; } = "";
+    private string secret = "";
+    public string Secret { get => secret; set => secret = value ?? ""; }
+    internal bool ReadFailed { get; set; }
+    internal bool Active => Enabled && !ReadFailed && Secret.Length is > 0 and <= 4096 && !string.IsNullOrWhiteSpace(Secret) && !Secret.Any(char.IsControl);
     public string RelayOrigin { get; set; } = RelayClient.Origin;
     public List<RetiredCredential> RetiredSecrets { get; set; } = [];
 
@@ -26,11 +29,55 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     public override string Name => "JellySee Notifications";
     public override Guid Id => Guid.Parse(PluginId);
     public override string Description => "Private, audience-scoped library addition and removal notifications for JellySee.";
+    internal static readonly Lock Handoff = new();
+    private readonly Lock saves = new();
+    private bool uninstalled;
+
+    // BasePlugin calls this with defaults on any XML read failure. Never
+    // overwrite the unreadable file or treat those defaults as a rotation.
+    public override void SaveConfiguration(PluginConfiguration config)
+    {
+        if (!config.Enabled && config.Secret.Length == 0 && config.RetiredSecrets is { Count: 0 })
+        {
+            config.ReadFailed = File.Exists(ConfigurationFilePath);
+            return;
+        }
+        base.SaveConfiguration(config);
+    }
+
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
     {
         var next = (PluginConfiguration)configuration;
-        next.RetiredSecrets = Credentials.Rotate(Configuration, next.Secret, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        base.UpdateConfiguration(next);
+        next.Secret = next.Secret.Trim();
+        if (next.Secret.Length > 4096 || next.Secret.Any(char.IsControl)) throw new ArgumentException("Invalid relay secret.");
+        lock (saves)
+        {
+            next.RetiredSecrets = Credentials.Rotate(Configuration, next.Secret, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            string path = ConfigurationFilePath;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            string temp = path + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                XmlSerializer.SerializeToFile(next, temp);
+                lock (Handoff)
+                {
+                    if (uninstalled) throw new InvalidOperationException();
+                    File.Move(temp, path, overwrite: true);
+                    Configuration = next;
+                }
+            }
+            finally { File.Delete(temp); }
+        }
+        ConfigurationChanged?.Invoke(this, next);
+    }
+
+    public override void OnUninstalling()
+    {
+        lock (Handoff)
+        {
+            uninstalled = true;
+            Configuration = new();
+        }
     }
     public IEnumerable<PluginPageInfo> GetPages() => [new() { Name = Name, EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.html" }];
 }
