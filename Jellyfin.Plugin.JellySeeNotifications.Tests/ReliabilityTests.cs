@@ -778,6 +778,46 @@ public sealed class ReliabilityTests
         finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Fact] public async Task LiveLaneRecoversAfterThirtyMinuteStallWithoutRestart()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds());
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] }; fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && Beats() == 1);
+            string boot = h.Service.Snapshot.BootId;
+            // Refresh the roster before the heartbeat so no second lookup times out behind it.
+            clock.Advance(TimeSpan.FromSeconds(580) - clock.GetElapsedTime(h.Service.Snapshot.AdminStamp));
+            await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            fake.Block = release; fake.BlockOp = "admins";
+            clock.Advance(TimeSpan.FromSeconds(20));
+            await Pump(clock, () => fake.Entered != 0);
+            clock.Advance(TimeSpan.FromSeconds(16));
+            await Pump(clock, () => Beats() == 2);
+            clock.Advance(TimeSpan.FromMinutes(31));
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "jellyfinStalled" && Beats() == 3);
+            Assert.Equal("not", h.Service.Health().Health);
+
+            release.Set();
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.Add(2); h.EmitAdd(2);
+            await Pump(clock, () => h.Service.Snapshot.LastAckAt != null);
+            Assert.Equal(Id(2), Assert.Single(SentEvents(h)).GetProperty("id").GetString());
+            clock.Advance(TimeSpan.FromMinutes(5));
+            await Pump(clock, () => Beats() == 4 && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.Equal(boot, beat.RootElement.GetProperty("bootId").GetString());
+            Assert.Equal("none", beat.RootElement.GetProperty("errorCode").GetString());
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+            Assert.Equal("healthy", h.Service.Health().Health);
+        }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task StuckLiveLaneRetainsAdminsThroughWarningButNotBeyondOneHour()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
@@ -2472,7 +2512,7 @@ public sealed class ReliabilityTests
         public bool IsTitle(BaseItem item) => true;
         public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, Digest, seq, life); }
         internal string[] AdminHashes = [UserHash];
-        public string[] AdminUserHashes(string serverKey) => AdminHashes;
+        public string[] AdminUserHashes(string serverKey) { Wait("admins"); return AdminHashes; }
         internal bool ReadyValue = true;
         internal readonly ConcurrentBag<string> Reads = [];
         public bool Ready(BaseItem item, long queuedAt, long now) { Reads.Add(item.Id.ToString("N")); return ReadyValue; }

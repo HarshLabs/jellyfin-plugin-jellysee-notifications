@@ -543,7 +543,7 @@ public sealed class NotificationService : BackgroundService
                                 journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
                             scan = null;
-                            if (inventoryComplete && !lanes.Stuck && error is "libraryStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
+                            if (inventoryComplete && !lanes.Stuck && error is "libraryStalled" or "jellyfinStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
                         }
                     }
                     catch (LibraryPendingException) { }
