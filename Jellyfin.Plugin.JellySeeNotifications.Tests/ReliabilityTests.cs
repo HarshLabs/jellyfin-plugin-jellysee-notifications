@@ -914,6 +914,74 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task ProgressingBaselineAndCoveredRefreshStayHealthy(bool firstInstall)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        const int titles = 340;
+        for (int i = 1; i <= titles; i++) fake.Add(i);
+        if (!firstInstall)
+        {
+            using var journal = new Journal(temp.Path);
+            journal.Commit(new Change { Kind = "library", Library = FixtureLibrary(0) });
+            foreach (var id in fake.Items.Keys)
+                journal.State.Apply(new() { Kind = "title", Title = new(id, "Movie", [Id(8)], null, 1, 0) });
+            journal.Compact();
+        }
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            if (!firstInstall)
+            {
+                await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+                clock.Advance(TimeSpan.FromMinutes(16));
+            }
+            // Keep every read below its deadline while a single pass spans more
+            // than two heartbeat intervals and the entire coverage grace period.
+            int start = firstInstall ? 0 : titles;
+            await Pump(clock, () => fake.Reads.Count > start);
+            for (int i = 0; i < 250; i++)
+            {
+                int before = fake.Reads.Count;
+                clock.Advance(TimeSpan.FromSeconds(8));
+                await Pump(clock, () => fake.Reads.Count > before);
+            }
+            Assert.InRange(fake.Reads.Count - start, 251, titles - 1);
+            Assert.Equal(!firstInstall, h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Equal("healthy", h.Service.Health().Health);
+            if (!firstInstall) Assert.Null(h.Service.Snapshot.UncoveredStamp);
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.InRange(beat.RootElement.GetProperty("uncoveredAge").GetInt64(), 0, firstInstall ? 30 : 0);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Fact] public async Task RepeatingTheSameBaselinePrefixCannotHideAStall()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake
+        {
+            Libraries = [FixtureLibrary(0) with { BaselineComplete = false }], Failure = "metadata",
+            CensusIds = [Guid.ParseExact(Id(1), "N"), Guid.ParseExact(Id(2), "N")]
+        };
+        fake.Add(1); fake.Add(2);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "reconcileFailed");
+            clock.Advance(TimeSpan.FromMinutes(31));
+            await Pump(clock, () => fake.Reads.Count >= 2 && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.True(Heartbeat.Age(clock, h.Service.Snapshot.UncoveredStamp) > 1800);
+            fake.Failure = null;
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Service.Health().Health == "healthy");
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task IndependentHeartbeatKeepsLeaseAndLastKnownCountersWhileWorkerCannotProgress()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var blocked = new ManualResetEventSlim(); int opens = 0;

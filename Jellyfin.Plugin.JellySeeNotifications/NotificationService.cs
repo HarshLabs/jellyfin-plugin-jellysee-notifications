@@ -304,6 +304,7 @@ public sealed class NotificationService : BackgroundService
         storageOpened.TrySetResult();
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
+        var baselineProgress = new Dictionary<string, int>(StringComparer.Ordinal);
         Scan? scan = null;
         var pendingSignals = new Queue<Signal>();
         using var pendingOwner = new PendingSignalOwner(this, pendingSignals);
@@ -469,7 +470,18 @@ public sealed class NotificationService : BackgroundService
                         var view = lanes.Inventory();
                         var poll = InventoryRules.Evaluate(journal.State.Libraries.Values.ToArray(), view.Libraries, true, emptyPolls);
                         emptyPolls = poll.EmptyPolls;
-                        if (poll.Complete) { lock (coverageGate) libraryRoots = view.Roots.Where(r => poll.Current.Any(l => l.Id == r.Id)).ToImmutableArray(); inventoryComplete = true; if (error == "inventoryIncomplete") SetError("none"); if (ReconcileInventory(journal, engine, poll, now, setupHash)) reconcileAt = null; }
+                        if (poll.Complete)
+                        {
+                            lock (coverageGate) libraryRoots = view.Roots.Where(r => poll.Current.Any(l => l.Id == r.Id)).ToImmutableArray();
+                            inventoryComplete = true;
+                            if (error == "inventoryIncomplete") SetError("none");
+                            if (ReconcileInventory(journal, engine, poll, now, setupHash))
+                            {
+                                foreach (string id in baselineProgress.Keys.Where(id => !poll.Current.Any(l => l.Id == id)).ToArray())
+                                    baselineProgress.Remove(id);
+                                reconcileAt = null;
+                            }
+                        }
                         else { inventoryComplete = false; Uncover("inventoryIncomplete"); }
                         inventoryAt = Mono;
                     }
@@ -479,6 +491,9 @@ public sealed class NotificationService : BackgroundService
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
                 if (scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)
                 { scan = new(folder, journal.State.Seq, journal.State, Volatile.Read(ref covered).Contains(folder.Id), Interlocked.Read(ref coverageEpoch)); libraryAt = Mono; }
+                // An initial baseline can take hours. Only new progress counts:
+                // retrying a failed prefix must not hide a stalled installation.
+                var activeScan = scan;
                 if (scan is not null && engine.BudgetAvailable())
                 {
                     try
@@ -538,8 +553,28 @@ public sealed class NotificationService : BackgroundService
                     }
                     engine.Sweep(now); readyAt = Mono; readyRequested = rosterPending || engine.WorkPending;
                 }
-                bool censusComplete = inventoryComplete && scan is null && journal.State.Libraries.Values.All(l => Volatile.Read(ref covered).Contains(l.Id));
-                if (censusComplete) uncoveredStamp = null; else uncoveredStamp ??= Mono;
+                var coverage = Volatile.Read(ref covered);
+                bool allCovered = inventoryComplete && journal.State.Libraries.Values.All(l => coverage.Contains(l.Id));
+                bool censusComplete = allCovered && scan is null;
+                if (allCovered)
+                {
+                    uncoveredStamp = null;
+                    baselineProgress.Clear();
+                }
+                else
+                {
+                    uncoveredStamp ??= Mono;
+                    if (inventoryComplete && activeScan is { Library.BaselineComplete: false } baseline &&
+                        !journal.State.Libraries.Values.Any(l => l.BaselineComplete && !coverage.Contains(l.Id)))
+                    {
+                        int position = baseline.Position + baseline.RemovalPosition;
+                        if (position > baselineProgress.GetValueOrDefault(baseline.Library.Id))
+                        {
+                            baselineProgress[baseline.Library.Id] = position;
+                            uncoveredStamp = Mono;
+                        }
+                    }
+                }
                 var pendingSetups = pendingSignals.Where(s => s.Op == "add").Select(s => s.Setup).ToHashSet(StringComparer.Ordinal);
                 var recoveringSetups = journal.State.Notices.Values.Where(n => n.Stage == "pendingAdd" && (n.Origin == "recovery" || n.Folded || n.EnqueuedSeq <= journal.State.Health.QuietThroughSeq)).Select(n => n.SetupHash).ToHashSet(StringComparer.Ordinal);
                 // Freeze only candidates already present when this outage becomes eligible.
