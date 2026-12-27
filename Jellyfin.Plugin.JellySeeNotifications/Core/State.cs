@@ -328,7 +328,6 @@ public static class Rules
     public static bool Upgrade(Notice removal, Addition add) => removal.Id != add.Id && removal.Type == add.Type &&
         !string.IsNullOrEmpty(removal.ProviderDigest) && removal.ProviderDigest == add.ProviderDigest &&
         Math.Abs(removal.QueuedAt - add.At) <= MoveWindow && removal.SetupHash == add.SetupHash;
-    public static bool Bulk(IEnumerable<Notice> removals, string folder) => removals.Count(n => n.Op == "rm" && n.Folders.Contains(folder)) > 200;
 }
 
 public sealed record InventoryResult(bool Complete, int EmptyPolls, Library[] Current, Library[] Removed);

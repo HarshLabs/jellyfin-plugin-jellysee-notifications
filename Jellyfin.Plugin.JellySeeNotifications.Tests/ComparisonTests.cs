@@ -27,17 +27,24 @@ public sealed partial class ReliabilityTests
             clock.Advance(TimeSpan.FromSeconds(1));
             foreach (int number in new[] { 2, 6 })
             {
-                var notice = Event(number) with { Id = Id(number), FirstSeenAt = 100 };
-                engine.Put(notice);
-                await Assert.ThrowsAsync<IOException>(() => Poll(() => engine.Freshen(notice, 1501)));
+                engine.QueueAdd(Id(number), "Movie", Id(100 + number), 100, Setup);
+                bool failed = false;
+                await Until(() =>
+                {
+                    engine.AdvanceAdds(1501, _ => failed = true, Id(number));
+                    return failed;
+                });
             }
             Assert.Equal(clock.TimestampFrequency, engine.EvaluationFailure);
             clock.Advance(TimeSpan.FromSeconds(1));
             release.Set();
             await Poll(() => lanes.Remember(ids[0], lanes.ReadBatch("pass", ids, 0, 2, 1502)[0]));
-            var discovered = Event(1) with { Id = ids[0], FirstSeenAt = 100 };
-            engine.Put(discovered);
-            await Poll(() => Assert.NotNull(engine.Freshen(discovered, 1502)));
+            engine.QueueAdd(ids[0], "Movie", Id(101), 100, Setup);
+            await Until(() =>
+            {
+                engine.AdvanceAdds(1502, Assert.Fail, ids[0]);
+                return journal.State.Notices[Id(101)].Stage == "outbox";
+            });
             Assert.Single(fake.Reads, id => id == ids[0]);
             Assert.Equal(clock.TimestampFrequency, engine.EvaluationFailure);
         }

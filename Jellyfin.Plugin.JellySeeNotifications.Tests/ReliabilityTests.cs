@@ -30,29 +30,13 @@ public sealed partial class ReliabilityTests
     private sealed class Model : INotificationLibrary
     {
         internal readonly Dictionary<string, ItemSnapshot> Items = new(StringComparer.Ordinal);
-        internal bool Allowed = true;
-        internal bool Unknown;
         internal bool ReadPending;
         internal int ReadCalls;
-        internal bool AsyncAudience;
-        internal long? SampleAt;
-        public long AudienceEvaluatedAt(string id, long now) => SampleAt ?? now;
-        internal readonly HashSet<string> PendingAudiences = [];
-        internal readonly Queue<string> ReadyAudiences = new();
-        internal void CompleteAudienceCalls()
-        {
-            foreach (string id in PendingAudiences.Take(16).ToArray()) { PendingAudiences.Remove(id); ReadyAudiences.Enqueue(id); }
-            while (ReadyAudiences.Count > 32) ReadyAudiences.Dequeue();
-        }
         public bool ScanRunning { get; set; }
         internal void Add(int id, string? digest = null, string? folder = null) => Items[Id(id)] = new(new(Id(id), "Movie", [folder ?? Id(8)], digest, 0, 0), true, null);
         public ItemSnapshot? Read(string id, long queuedAt, long now) { ReadCalls++; return ReadPending ? throw new LibraryPendingException() : Items.GetValueOrDefault(id); }
-        public string[] Audience(string? id, string[] folders, long now)
-        {
-            if (Unknown) throw new LibraryCallException();
-            if (AsyncAudience && id is not null && !ReadyAudiences.Contains(id)) { PendingAudiences.Add(id); throw new LibraryPendingException(); }
-            return Allowed && (id is null || Items.ContainsKey(id)) ? [UserHash] : [];
-        }
+        public string[] Audience(string? id, string[] folders, long now) =>
+            id is null || Items.ContainsKey(id) ? [UserHash] : [];
     }
     private static void Bound(Journal j, string profile = "profile") => j.Commit(new Change { Kind = "binding", Binding = new(Id(999), profile, UserHash, Setup) });
 
@@ -409,7 +393,7 @@ public sealed partial class ReliabilityTests
         Assert.True(Assert.Single(j.State.Notices.Values).Quiet);
     }
 
-    [Fact] public void EightDayGap237AdditionsHasOneSummaryAndZeroIndividualAddsIncludingAfterRestart()
+    [Fact] public async Task EightDayGap237AdditionsHasOneSummaryAndZeroIndividualAddsIncludingAfterRestart()
     {
         using var temp = new TempDirectory(); var model = new Model();
         string eventId;
@@ -419,10 +403,14 @@ public sealed partial class ReliabilityTests
             Bound(j); var e = new Engine(j, model, Identity.ServerKey("fixture")); e.BeginRecovery(Setup, now);
             for (int i = 1; i <= 237; i++) { model.Add(i); e.QueueAdd(Id(i), "Movie", Id(1000 + i), now, Setup, "recovery"); }
             e.AdvanceAdds(now + 1, _ => { });
-            foreach (var n in j.State.Notices.Values.ToArray()) Assert.Null(e.Freshen(n, now + 2));
+            foreach (var n in j.State.Notices.Values.ToArray()) Assert.Null(e.Prepare(n, now + 2));
             e.AdvanceRecovery(Setup, now + 2, true);
             var summary = Assert.Single(j.State.Notices.Values); Assert.Equal("summary", summary.Op);
-            var fresh = e.Freshen(summary, now + 2)!; Assert.Equal(new[] { UserHash }, fresh.Audience);
+            var fake = new CompatFake();
+            for (int i = 1; i <= 237; i++) fake.Add(i);
+            using var lanes = new LibraryLanes(fake, "key", new Clock());
+            var sender = new Engine(j, lanes, Identity.ServerKey("fixture"));
+            var fresh = (await sender.Submit(lanes, summary, now + 2))!; Assert.Equal(new[] { UserHash }, fresh.Audience);
             using var json = JsonDocument.Parse(Wire.Encode("fixture", [UserHash], [fresh]));
             Assert.Equal(3, json.RootElement.GetProperty("v").GetInt32());
             Assert.Equal(new[] { "a", "at", "e", "firstSeenAt", "life", "op", "origin", "outageStart", "presentationKey", "profile" }, json.RootElement.GetProperty("events")[0].EnumerateObject().Select(p => p.Name).Order());
@@ -441,7 +429,7 @@ public sealed partial class ReliabilityTests
         if (removal) { e.Index(m.Items[Id(1)].Title); e.Remove(Id(1), Id(100), 1001, Setup, "recovery"); e.AdvanceRemovals(1700, _ => { }); }
         e.AdvanceRecovery(Setup, 1701, true);
         Assert.DoesNotContain(j.State.Notices.Values, n => n.Op == "summary");
-        Assert.All(j.State.Notices.Values, n => Assert.True(e.Freshen(n, 1701)!.Quiet));
+        Assert.All(j.State.Notices.Values, n => Assert.True(e.Prepare(n, 1701)!.Quiet));
     }
 
     [Fact] public void FirstAdditionAfterCutoffEmitsOnceAcrossLibrariesAndCrash()
@@ -469,33 +457,46 @@ public sealed partial class ReliabilityTests
         e.Acknowledge(j.State.Notices.Values.Where(n => n.Op == "summary").Select(n => n.EventId).ToHashSet(), 1701);
         e.QueueAdd(Id(2), "Movie", Id(101), 1800, Setup, "recovery"); e.AdvanceAdds(1801, _ => { }); e.AdvanceRecovery(Setup, 1801, true);
         e.AdvanceAdds(1802, _ => { });
-        foreach (var n in j.State.Notices.Values.ToArray()) Assert.Null(e.Freshen(n, 1803));
+        foreach (var n in j.State.Notices.Values.ToArray()) Assert.Null(e.Prepare(n, 1803));
         e.AdvanceRecovery(Setup, 1804, true); Assert.Empty(j.State.Notices); Assert.Equal(old, j.State.Recoveries[Setup].Id);
         e.QueueAdd(Id(3), "Movie", Id(102), 1900, Setup, "recovery"); e.AdvanceAdds(1901, _ => { });
-        Assert.Null(e.Freshen(j.State.Notices[Id(102)], 1902)); e.AdvanceRecovery(Setup, 1903, true);
+        Assert.Null(e.Prepare(j.State.Notices[Id(102)], 1902)); e.AdvanceRecovery(Setup, 1903, true);
         Assert.NotEqual(old, Assert.Single(j.State.Notices.Values).OutageId);
     }
 
-    [Fact] public void SummaryAudienceIsCurrentOnEveryRetryAndUnknownDefers()
+    [Fact] public async Task SummaryAudienceIsCurrentOnEveryRetryAndUnknownDefers()
     {
-        using var temp = new TempDirectory(); using var j = new Journal(temp.Path); var m = new Model(); m.Add(1); Bound(j);
-        var e = new Engine(j, m, "key"); e.BeginRecovery(Setup, 1000); e.QueueAdd(Id(1), "Movie", Id(100), 1001, Setup, "recovery"); e.AdvanceAdds(1002, _ => { }); e.AdvanceRecovery(Setup, 1002, true);
-        var n = Assert.Single(j.State.Notices.Values, n => n.Op == "summary"); Assert.NotEmpty(e.Freshen(n, 1003)!.Audience);
-        m.Allowed = false; Assert.Empty(e.Freshen(n, 1004)!.Audience); Assert.Empty(j.State.Notices[n.EventId].Audience);
-        m.Allowed = true; m.Unknown = true; Assert.Throws<LibraryCallException>(() => e.Freshen(n, 1005));
-        m.Unknown = false; var fresh = e.Freshen(n, 1006)!; Assert.Equal(n.EventId, fresh.EventId); Assert.Equal(n.FirstSeenAt, fresh.FirstSeenAt);
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake(); fake.Add(2); Bound(j);
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        e.QueueAdd(Id(2), "Movie", Id(100), 1001, Setup, "recovery");
+        await e.Advance(1002); e.AdvanceRecovery(Setup, 1002, true);
+        var n = Assert.Single(j.State.Notices.Values, n => n.Op == "summary");
+        Assert.NotEmpty((await e.Submit(lanes, n, 1003))!.Audience);
+        fake.AudienceAllowed = false;
+        Assert.Empty((await e.Submit(lanes, n, 1004))!.Audience);
+        fake.AudienceAllowed = true; fake.Failure = "audience";
+        await Assert.ThrowsAsync<IOException>(() => e.Submit(lanes, n, 1005));
+        fake.Failure = null;
+        var fresh = (await e.Submit(lanes, n, 1006))!;
+        Assert.Equal(n.EventId, fresh.EventId); Assert.Equal(n.FirstSeenAt, fresh.FirstSeenAt);
+        Assert.NotEmpty(fresh.Audience);
     }
 
-    [Fact] public void SummaryEvaluationMakesProgressBeyondTheBoundedAudienceCache()
+    [Fact] public async Task SummaryEvaluationMakesProgressBeyondTheBoundedAudienceCache()
     {
-        using var temp = new TempDirectory(); using var j = new Journal(temp.Path); var m = new Model { AsyncAudience = true }; Bound(j);
-        var e = new Engine(j, m, "key"); e.BeginRecovery(Setup, 1000);
-        for (int i = 1; i <= 237; i++) { m.Add(i); e.QueueAdd(Id(i), "Movie", Id(1000 + i), 1001, Setup, "recovery"); }
-        e.AdvanceAdds(1002, _ => { }); e.AdvanceRecovery(Setup, 1002, true); var n = Assert.Single(j.State.Notices.Values, n => n.Op == "summary");
-        Notice? result = null;
-        for (int i = 0; i < 100 && result is null; i++)
-        { try { result = e.Freshen(n, 1003 + i); } catch (LibraryPendingException) { } m.CompleteAudienceCalls(); }
-        Assert.NotNull(result); Assert.Equal(new[] { UserHash }, result.Audience);
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake(); Bound(j);
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        FillRecovery(j, 2050);
+        for (int i = 1; i <= 2050; i++) fake.Add(i);
+        e.AdvanceRecovery(Setup, 1002, true);
+        var n = Assert.Single(j.State.Notices.Values);
+        var result = await e.Submit(lanes, n, 1003);
+        Assert.Equal(new[] { UserHash }, result!.Audience);
+        Assert.Equal(2051, fake.AudienceCalls);
     }
 
     [Fact] public void ANewExpiredLiveOutageDoesNotReuseAnAlreadyDrainedSummary()
@@ -504,7 +505,7 @@ public sealed partial class ReliabilityTests
         var e = new Engine(j, m, "key"); var old = e.BeginRecovery(Setup, 1000);
         j.Commit(new Change { Kind = "recovery", Recovery = old with { Complete = true, Emitted = true, HasAddition = true } }, new() { Kind = "recoveryItem", RecoveryItem = new(Id(1), old.Id, Setup) });
         e.Put(Event(100) with { Id = Id(1), SetupHash = Setup, QueuedAt = 10000, At = 10000, Audience = [UserHash] });
-        Assert.Null(e.Freshen(j.State.Notices[Id(100)], 14000)); e.AdvanceRecovery(Setup, 14001, true);
+        Assert.Null(e.Prepare(j.State.Notices[Id(100)], 14000)); e.AdvanceRecovery(Setup, 14001, true);
         var summary = Assert.Single(j.State.Notices.Values); Assert.Equal("summary", summary.Op); Assert.NotEqual(old.Id, summary.OutageId);
         Assert.Equal(Identity.PresentationKey("key", "profile"), summary.PresentationKey);
         Assert.Equal(summary.OutageId, Assert.Single(j.State.RecoveryItems.Values).OutageId);
@@ -514,8 +515,8 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path); var m = new Model(); m.Add(1); Bound(j);
         var e = new Engine(j, m, "key"); e.QueueAdd(Id(1), "Movie", Id(100), 1000, Setup); e.AdvanceAdds(1001, _ => { });
-        var n = j.State.Notices[Id(100)]; Assert.Equal(1000, n.FirstSeenAt); Assert.NotNull(e.Freshen(n, 1002));
-        Assert.Null(e.Freshen(n, 1000 + 12 * 3600)); e.AdvanceRecovery(Setup, 50000, true);
+        var n = j.State.Notices[Id(100)]; Assert.Equal(1000, n.FirstSeenAt); Assert.NotNull(e.Prepare(n, 1002));
+        Assert.Null(e.Prepare(n, 1000 + 12 * 3600)); e.AdvanceRecovery(Setup, 50000, true);
         Assert.Equal("summary", Assert.Single(j.State.Notices.Values).Op);
     }
 
@@ -557,7 +558,7 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path); var m = new Model { ScanRunning = true }; m.Add(1, UserHash); m.Add(2, UserHash); Bound(j);
         var e = new Engine(j, m, "key"); e.Index(m.Items[Id(1)].Title); e.QueueAdd(Id(2), "Movie", Id(100), 1000, Setup); e.AdvanceAdds(1001, _ => { });
-        e.AdvanceAdds(2801, _ => { }); Assert.Null(e.Freshen(j.State.Notices[Id(100)], 2801)); e.AdvanceRecovery(Setup, 2802, true);
+        e.AdvanceAdds(2801, _ => { }); Assert.Null(e.Prepare(j.State.Notices[Id(100)], 2801)); e.AdvanceRecovery(Setup, 2802, true);
         Assert.Single(j.State.Notices.Values, n => n.Op == "summary");
     }
 
@@ -1159,7 +1160,7 @@ public sealed partial class ReliabilityTests
         {
             var removal = Event(number) with { Op = "rm", Folders = [Id(folder)], FirstSeenAt = 100 };
             engine.Put(removal);
-            await Assert.ThrowsAsync<IOException>(() => Poll(() => engine.Freshen(removal, 1500)));
+            await Assert.ThrowsAsync<IOException>(() => engine.Submit(lanes, removal, 1500));
             clock.Advance(TimeSpan.FromSeconds(1));
         }
 
@@ -2202,14 +2203,32 @@ public sealed partial class ReliabilityTests
         finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public void CachedSummaryEntitlementKeepsItsActualEvaluationTimestampOnTheWire()
+    [Fact] public async Task CachedSummaryEntitlementKeepsItsActualEvaluationTimestampOnTheWire()
     {
-        using var temp = new TempDirectory(); using var j = new Journal(temp.Path); var m = new Model { SampleAt = 1001 }; m.Add(1); Bound(j);
-        var e = new Engine(j, m, "key"); e.BeginRecovery(Setup, 1000); e.QueueAdd(Id(1), "Movie", Id(100), 1001, Setup, "recovery"); e.AdvanceAdds(1002, _ => { }); e.AdvanceRecovery(Setup, 1002, true);
-        var summary = Assert.Single(j.State.Notices.Values, n => n.Op == "summary");
-        Assert.Equal(1001, e.Freshen(summary, 1100)!.At);
-        Assert.Throws<LibraryPendingException>(() => e.Freshen(summary, 2302));
-        m.SampleAt = 2303; Assert.Equal(2303, e.Freshen(summary, 2303)!.At);
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var clock = new Clock(); var fake = new CompatFake(); fake.Add(1); Bound(j);
+        using var lanes = new LibraryLanes(fake, "key", clock);
+        var e = new Engine(j, lanes, "key");
+        FillRecovery(j, 1); e.AdvanceRecovery(Setup, 1001, true);
+        var summary = Assert.Single(j.State.Notices.Values);
+        Dictionary<string, Engine.Evidence> evidence = new() { [summary.OutageId!] = e.SummaryEvidence(summary, 1001) };
+        using var release = new ManualResetEventSlim();
+        fake.BlockOp = "get"; fake.BlockedId = Id(1); fake.Block = release;
+        async Task Queue(long now)
+        {
+            release.Reset();
+            try { Assert.Throws<LibraryPendingException>(() => lanes.Handoff(Setup, [summary], evidence, now)); }
+            finally { release.Set(); }
+            await lanes.Live.CallAsync(() => true, default);
+        }
+        await Queue(1001);
+        clock.Advance(TimeSpan.FromSeconds(99));
+        var batch = lanes.Handoff(Setup, [summary], evidence, 1100);
+        Assert.Equal(1001, e.ApplyDecision(batch.Decisions.Single(), batch.At, 1100)!.At);
+        await Queue(1100);
+        clock.Advance(TimeSpan.FromSeconds(1202));
+        Assert.Throws<LibraryPendingException>(() => lanes.Handoff(Setup, [summary], evidence, 2302));
+        Assert.Equal(2303, (await e.Submit(lanes, summary, 2303))!.At);
     }
 
     [Theory] [InlineData(-3600, false)] [InlineData(3600, false)] [InlineData(-3600, true)] [InlineData(3600, true)]
@@ -2274,7 +2293,7 @@ public sealed partial class ReliabilityTests
         e.Put(Event(100) with { Op = "rm", Stage = "pendingRemove", Folders = [Id(8)], QueuedAt = at + 540, SetupHash = Setup });
         e.AdvanceRemovals(at + 1140, _ => { }); var removal = j.State.Notices[Id(100)]; Assert.Equal(at, removal.At);
         fake.AudienceAllowed = false; clock.Advance(TimeSpan.FromMinutes(15)); Notice? result = removal;
-        await Poll(() => result = e.Freshen(removal, at + 2040)); Assert.Null(result); Assert.Equal(2, fake.AudienceCalls);
+        result = await e.Submit(lanes, removal, at + 2040); Assert.Null(result); Assert.Equal(2, fake.AudienceCalls);
     }
 
     [Fact] public void RunningRefreshMediaLibraryTaskUsesJellyfinsActualScheduledTaskKey()
@@ -2498,11 +2517,15 @@ public sealed partial class ReliabilityTests
         long now = clock.GetUtcNow().ToUnixTimeSeconds(); var engine = new Engine(j, model, Identity.ServerKey("fixture"));
         engine.BeginRecovery(setup, now); engine.QueueAdd(Id(1), "Movie", Id(100), now, setup, "recovery");
         engine.AdvanceAdds(now + 1, _ => { });
-        foreach (var n in j.State.Notices.Values.ToArray()) engine.Freshen(n, now + 2);
+        foreach (var n in j.State.Notices.Values.ToArray()) engine.Prepare(n, now + 2);
         engine.AdvanceRecovery(setup, now + 2, true);
         var summaries = j.State.Notices.Values.Where(n => n.Op == "summary").ToArray();
         Assert.Equal(65, summaries.Select(n => n.Profile).Distinct().Count());
-        Assert.All(summaries, n => Assert.Equal(new[] { UserHash }, engine.Freshen(n, now + 2)!.Audience));
+        var fake = new CompatFake(); fake.Add(1);
+        using var lanes = new LibraryLanes(fake, "key", clock);
+        var sender = new Engine(j, lanes, Identity.ServerKey("fixture"));
+        foreach (var n in summaries)
+            Assert.Equal(new[] { UserHash }, (await sender.Submit(lanes, n, now + 2))!.Audience);
     }
 
     [Theory] [InlineData(false)] [InlineData(true)]
@@ -2589,11 +2612,12 @@ public sealed partial class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public void RecoveryAdditionSurvivesACompleteCensusWhileApprovalIsPending()
+    [Fact] public async Task RecoveryAdditionSurvivesACompleteCensusWhileApprovalIsPending()
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
-        var model = new Model(); model.Add(1); Bound(j);
-        var engine = new Engine(j, model, "key"); var recovery = engine.BeginRecovery(Setup, 1000);
+        var fake = new CompatFake(); fake.Add(1); Bound(j);
+        using var lanes = new LibraryLanes(fake, "key", new Clock());
+        var engine = new Engine(j, lanes, "key"); var recovery = engine.BeginRecovery(Setup, 1000);
         j.Commit(new Change { Kind = "recovery", Recovery = recovery with { HasAddition = true } },
             new() { Kind = "recoveryItem", RecoveryItem = new(Id(1), recovery.Id, Setup) });
         engine.AdvanceRecovery(Setup, 1001, true, waitForApproval: true);
@@ -2601,7 +2625,7 @@ public sealed partial class ReliabilityTests
         Assert.Equal(recovery.Id, engine.BeginRecovery(Setup, 1002).Id);
         Assert.Contains(j.State.RecoveryItems.Values, item => item.Id == Id(1) && item.OutageId == recovery.Id);
         engine.AdvanceRecovery(Setup, 1003, false);
-        Assert.Equal(new[] { UserHash }, engine.Freshen(Assert.Single(j.State.Notices.Values), 1003)!.Audience);
+        Assert.Equal(new[] { UserHash }, (await engine.Submit(lanes, Assert.Single(j.State.Notices.Values), 1003))!.Audience);
     }
 
     [Theory] [InlineData(1, false)] [InlineData(1, true)] [InlineData(9, false)]
@@ -2704,7 +2728,7 @@ public sealed partial class ReliabilityTests
         var until = DateTime.UtcNow.AddSeconds(8);
         while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); await Task.Delay(5); }
     }
-    private static async Task Poll(Action action) => await Until(() => { try { action(); return true; } catch (LibraryPendingException) { return false; } });
+    internal static async Task Poll(Action action) => await Until(() => { try { action(); return true; } catch (LibraryPendingException) { return false; } });
     internal static async Task Pump(Clock clock, Func<bool> predicate)
     {
         var until = DateTime.UtcNow.AddSeconds(10);

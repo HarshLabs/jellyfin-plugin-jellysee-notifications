@@ -77,7 +77,7 @@ public sealed partial class ReliabilityTests
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
         using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock());
         var e = new Engine(j, lanes, "key");
-        var n = RecoveryAdd(1, 1001); e.Put(n); e.Freshen(n, 1002);
+        var n = RecoveryAdd(1, 1001); e.Put(n); e.Prepare(n, 1002);
         e.AdvanceRecovery(Setup, 1003, true);
         e.Sweep(90000); Bound(j); e.AdvanceRecovery(Setup, 90001, true);
         Assert.Empty(j.State.RecoveryItems);
@@ -89,10 +89,10 @@ public sealed partial class ReliabilityTests
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
         using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock());
         var e = new Engine(j, lanes, "key"); Bound(j);
-        var one = RecoveryAdd(1, 1001); e.Put(one); e.Freshen(one, 1002); e.AdvanceRecovery(Setup, 1003, true);
+        var one = RecoveryAdd(1, 1001); e.Put(one); e.Prepare(one, 1002); e.AdvanceRecovery(Setup, 1003, true);
         var original = Assert.Single(j.State.Notices.Values);
         j.Commit(new Change { Kind = "binding", Binding = new(Id(998), "new", UserHash, Setup) });
-        var two = RecoveryAdd(2, 5000); e.Put(two); e.Freshen(two, 5001); e.AdvanceRecovery(Setup, 5002, true);
+        var two = RecoveryAdd(2, 5000); e.Put(two); e.Prepare(two, 5001); e.AdvanceRecovery(Setup, 5002, true);
         var added = Assert.Single(j.State.Notices.Values, n => n.Profile == "new");
         Assert.NotEqual(original.OutageId, added.OutageId);
         Assert.Equal(3, j.State.Notices.Count);
@@ -107,7 +107,7 @@ public sealed partial class ReliabilityTests
         using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock());
         var e = new Engine(j, lanes, "key"); Bound(j);
         j.Commit(new Change { Kind = "binding", Binding = new(Id(998), "new", UserHash, Setup) });
-        var work = RecoveryAdd(1, 1000); e.Put(work); e.Freshen(work, 1001); e.AdvanceRecovery(Setup, 1002, true);
+        var work = RecoveryAdd(1, 1000); e.Put(work); e.Prepare(work, 1001); e.AdvanceRecovery(Setup, 1002, true);
         var original = j.State.Notices.Values.First();
         e.Acknowledge([j.State.Notices.Values.Last().EventId], 1003);
         e.Sweep(88000); e.AdvanceRecovery(Setup, 88001, true);
@@ -125,17 +125,16 @@ public sealed partial class ReliabilityTests
         var fake = new CompatFake(); fake.Add(1); fake.Add(2);
         var clock = new Clock(); using var lanes = new LibraryLanes(fake, "key", clock);
         var e = new Engine(j, lanes, "key"); Bound(j);
-        foreach (int id in new[] { 1, 2 }) { var work = RecoveryAdd(id, 1000); e.Put(work); e.Freshen(work, 1001); }
+        FillRecovery(j, 101);
         e.AdvanceRecovery(Setup, 1002, true);
         var summary = Assert.Single(j.State.Notices.Values);
         Assert.Throws<LibraryPendingException>(() => lanes.RecoveryAccess(Id(1), 1003));
         await Until(() => fake.AudienceCalls == 1);
         int left = 1; e.BudgetAvailable = () => left-- > 0;
-        Assert.Throws<LibraryPendingException>(() => e.Freshen(summary, 1003));
+        Assert.Throws<LibraryPendingException>(() => e.SummaryEvidence(summary, 1003));
         clock.Advance(TimeSpan.FromSeconds(1201)); fake.Items.TryRemove(Id(2), out _);
         e.BudgetAvailable = () => true;
-        Notice? result = null;
-        await Poll(() => result = e.Freshen(summary, 2204));
+        var result = await e.Submit(lanes, summary, 2204);
         Assert.Equal(new[] { UserHash }, result!.Audience);
         Assert.Equal(2204, result.At);
     }

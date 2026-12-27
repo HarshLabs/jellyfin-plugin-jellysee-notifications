@@ -21,17 +21,6 @@ internal interface INotificationLibrary
     void CancelAudience(string? id, string[] folders) { }
     bool ScanRunning { get; }
 }
-internal sealed class DirectLibrary(IJellyfinCompat compat, string key) : INotificationLibrary
-{
-    public ItemSnapshot? Read(string id, long queuedAt, long now)
-    {
-        var item = compat.Get(id);
-        return item is null || !compat.IsTitle(item) ? null : new(compat.Describe(item, 0, 0), compat.Ready(item, queuedAt, now), compat.Series(item));
-    }
-    public string[] Audience(string? id, string[] folders, long now) => compat.Audience(id is null ? null : compat.Get(id), folders, key);
-    public bool ScanRunning => false;
-}
-
 // Exactly one thread per lane for the process lifetime. A timed-out call retains
 // its slot until it really returns; a restart never replaces either lane.
 internal sealed class LibraryLane : IDisposable

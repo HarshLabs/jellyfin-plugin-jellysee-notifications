@@ -1,5 +1,4 @@
 using Jellyfin.Plugin.JellySeeNotifications.Core;
-using MediaBrowser.Controller.Entities;
 
 namespace Jellyfin.Plugin.JellySeeNotifications;
 
@@ -9,7 +8,6 @@ public sealed class Engine
     private readonly Journal journal;
     private readonly INotificationLibrary source;
     private readonly string serverKey;
-    public Engine(Journal journal, IJellyfinCompat compat, string serverKey) : this(journal, new DirectLibrary(compat, serverKey), serverKey) { }
     internal Engine(Journal journal, INotificationLibrary source, string serverKey, TimeProvider? clock = null, CancellationToken stopping = default) { this.stopping = stopping; this.clock = clock ?? TimeProvider.System; this.journal = journal; this.source = source; this.serverKey = serverKey; }
     internal Func<bool> BudgetAvailable { get; set; } = () => true;
     internal bool WorkPending { get; private set; }
@@ -215,10 +213,6 @@ public sealed class Engine
             // a removal drained while its metadata read was pending. The original retry stays idempotent.
             PutRestoredAdd(notice, notice with { EventId = eventId == notice.EventId ? Identity.EventId() : eventId, Life = Life(id), Origin = origin, FirstSeenAt = now, Quiet = true, Folded = false, OutageId = null, CoverageId = coverageId });
         return authorityRetained;
-    }
-    public void Index(BaseItem item, long passSeq = long.MaxValue)
-    {
-        if (source.Read(item.Id.ToString("N"), 0, 0) is { } snapshot) Index(snapshot.Title, passSeq);
     }
     internal void Index(Title title, long passSeq = long.MaxValue) => IndexMany([title], passSeq);
     internal void IndexMany(IEnumerable<Title> titles, long passSeq)
@@ -507,26 +501,6 @@ public sealed class Engine
         return n;
     }
 
-    // Standalone refresh and production batch handoff share expiry and folding.
-    public Notice? Freshen(Notice n, long now)
-    {
-        if (Prepare(n, now) is not { } prepared) return null;
-        n = prepared;
-        if (n.Op == "summary")
-        {
-            // Always re-evaluate at submission, including retries. Unknown must never replace a verified audience.
-            var audience = RecoveryAudience(n, now);
-            var freshSummary = n with { At = audience.At, Audience = audience.Users }; Put(freshSummary);
-            return freshSummary;
-        }
-        if (!Rules.Stale(n.At, now)) return n;
-        if (n.Op == "rmlibrary") { var freshLibrary = n with { At = now }; Put(freshLibrary); return freshLibrary; }
-        var item = n.Op == "add" ? Evaluate(n, failedReads, () => source.Read(n.Id!, n.FirstSeenAt, now)) : null;
-        if (n.Op == "add" && item is null) { Drop(n.EventId, loss: false); return null; }
-        string[] audienceNow = Evaluate(n, failedAudiences, () => source.Audience(n.Op == "add" ? n.Id : null, n.Folders, now));
-        if (audienceNow.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false); return null; }
-        var fresh = n with { At = source.AudienceEvaluatedAt(n.Op == "add" ? n.Id : null, n.Folders, now), Audience = audienceNow }; Put(fresh); return fresh;
-    }
     internal Notice? ApplyDecision(LibraryLanes.Decision decision, long at, long now)
     {
         var n = decision.Notice;
@@ -595,11 +569,10 @@ public sealed class Engine
             var items = State.RecoveryItems.Values.Where(i => i.OutageId == outage).Select(i => i.Id).Take(101).ToArray();
             if (items.Length <= 100) return new(items, []);
         }
-        var proof = RecoveryAudience(summary, now);
-        return new(proof.Witnesses, proof.Users);
+        return RecoveryAudience(summary, now);
     }
 
-    private (string[] Users, long At, string[] Witnesses) RecoveryAudience(Notice summary, long now)
+    private Evidence RecoveryAudience(Notice summary, long now)
     {
         string outage = summary.OutageId!;
         if (!summaryAudiences.TryGetValue(outage, out var cursor))
@@ -636,9 +609,7 @@ public sealed class Engine
             throw new LibraryPendingException();
         }
         summaryAudiences.Remove(outage);
-        return (cursor.Proofs.Keys.Order(StringComparer.Ordinal).ToArray(),
-            cursor.Proofs.Count == 0 ? now : Math.Min(now, cursor.Proofs.Values.Min(p => p.At)),
-            cursor.Proofs.Values.Select(p => p.Item).Distinct().ToArray());
+        return new(cursor.Proofs.Values.Select(p => p.Item).Distinct().ToArray(), cursor.Proofs.Keys.ToArray());
     }
     internal void AdvanceRecovery(string setup, long now, bool complete, bool waitForApproval = false)
     {
