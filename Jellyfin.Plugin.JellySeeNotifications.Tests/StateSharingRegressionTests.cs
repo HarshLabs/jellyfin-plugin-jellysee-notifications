@@ -134,7 +134,7 @@ public sealed class StateSharingRegressionTests
     public void FailedOrStalledWorkerCleanupNeverAuthorizesReopen(bool stalled)
     {
         using var release = new ManualResetEventSlim();
-        using var worker = new StateIoWorker(default, TimeSpan.FromMilliseconds(100), () =>
+        using var worker = new StateIoWorker(default, TimeSpan.FromSeconds(stalled ? 3 : 30), () =>
         {
             if (stalled) release.Wait();
             throw new IOException("private-path-secret");

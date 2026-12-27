@@ -32,7 +32,8 @@ jobs:
           python-version: '3.13'
       - run: dotnet restore --locked-mode -warnaserror
       - run: dotnet build -c Release --no-restore -warnaserror
-      - run: dotnet test -c Release --no-build --no-restore -p:TestTfmsInParallel=true
+      # The Intel Mac runners are too slow for both frameworks at once.
+      - run: dotnet test -c Release --no-build --no-restore -p:TestTfmsInParallel=${{ matrix.os != 'macos-15-intel' }}
       - run: sh scripts/check-compatibility.sh
       - run: python -m unittest discover -s scripts -p 'test_*.py'
   build:

@@ -568,7 +568,7 @@ public sealed class ReliabilityTests
         string fixture = Path.Combine(AppContext.BaseDirectory, "Fixtures", "legacy-1.0.1-" + layout);
         foreach (string file in Directory.EnumerateFiles(fixture)) File.Copy(file, Path.Combine(temp.Path, Path.GetFileName(file)));
         var original = Directory.EnumerateFiles(temp.Path).ToDictionary(file => Path.GetFileName(file)!, File.ReadAllBytes);
-        using (var upgraded = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var upgraded = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
         {
             Assert.False(upgraded.RecoveredCorruption); var n = Assert.Single(upgraded.State.Notices.Values);
             Assert.Equal("recovery", n.Origin); Assert.Equal(n.QueuedAt, n.FirstSeenAt); Assert.Single(upgraded.State.Index);
@@ -577,7 +577,7 @@ public sealed class ReliabilityTests
         foreach (var file in original) Assert.Equal(file.Value, File.ReadAllBytes(Path.Combine(temp.Path, file.Key!)));
         using (var downgrade = new Journal(temp.Path))
         { Assert.False(downgrade.RecoveredCorruption); Assert.Single(downgrade.State.Notices); Assert.Single(downgrade.State.Index); Assert.Equal(7, downgrade.State.Health.Dropped); }
-        using var reupgrade = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        using var reupgrade = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true);
         Assert.False(reupgrade.RecoveredCorruption); Assert.Equal(42, reupgrade.State.Health.Dropped);
     }
 
@@ -608,7 +608,7 @@ public sealed class ReliabilityTests
         var clock = new Clock(); using var release = new ManualResetEventSlim(); using var lane = new LibraryLane("fixture", clock);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Assert.Throws<LibraryPendingException>(() => lane.Poll("first", () => { entered.TrySetResult(); release.Wait(); return 1; }));
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
         for (int i = 0; i < 1000; i++) Assert.Throws<LibraryPendingException>(() => lane.Poll("queued" + i, () => 1));
         Assert.InRange(lane.Count, 1, 17); clock.Advance(TimeSpan.FromSeconds(16));
         Assert.Throws<LibraryCallException>(() => lane.Poll("behind", () => 1)); release.Set();
@@ -733,12 +733,12 @@ public sealed class ReliabilityTests
     {
         using var temp = new TempDirectory(); int opens = 0; var clock = new Clock(); var logger = new RecordingLog { ThrowAfterRecording = code == 123 }; var pauses = new List<double>();
         using var harness = new ServiceHarness(temp.Path, clock, new PluginConfiguration(), logger: logger,
-            factory: (path, root, token, owner) => ++opens <= 3 ? throw new IOException("private-path-secret", unchecked((int)0x80070000) | code) : new Journal(path, root, token, TimeSpan.FromSeconds(3), owner),
+            factory: (path, root, token, owner) => ++opens <= 3 ? throw new IOException("private-path-secret", unchecked((int)0x80070000) | code) : new Journal(path, root, token, TimeSpan.FromSeconds(30), owner),
             retry: (delay, _) => { pauses.Add(delay.TotalSeconds); return Task.CompletedTask; });
         await harness.Service.StartAsync(default); await Until(() => harness.Service.Snapshot.StorageUnavailable == false && opens == 4);
         Assert.Equal(4, opens); Assert.Equal(new[] { 1d, 2d, 4d }, pauses); Assert.Single(logger.Messages); Assert.DoesNotContain("private-path-secret", logger.Messages[0]);
         Assert.False(harness.Service.ExecuteTask!.IsCompleted); Assert.DoesNotContain("Status", JsonSerializer.Serialize(harness.Config));
-        await harness.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
+        await harness.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     [Theory] [InlineData(false)] [InlineData(true)]
@@ -748,8 +748,8 @@ public sealed class ReliabilityTests
         using var harness = new ServiceHarness(temp.Path, clock, new PluginConfiguration(),
             factory: (path, root, token, owner) =>
             {
-                if (Interlocked.Increment(ref opens) != 1) return new Journal(path, root, token, TimeSpan.FromSeconds(1), owner);
-                blocked = new StateIoWorker(token, TimeSpan.FromMilliseconds(30), () => { if (inCleanup) release.Wait(); }); owner.Attach(blocked);
+                if (Interlocked.Increment(ref opens) != 1) return new Journal(path, root, token, TimeSpan.FromSeconds(30), owner);
+                blocked = new StateIoWorker(token, inCleanup ? TimeSpan.FromSeconds(3) : TimeSpan.FromMilliseconds(30), () => { if (inCleanup) release.Wait(); }); owner.Attach(blocked);
                 if (!inCleanup) Assert.Throws<StatePersistenceException>(() => blocked.Invoke(() => release.Wait()));
                 else blocked.Invoke(() => { });
                 blocked.Dispose(); throw new StatePersistenceException(new IOException("secret"));
@@ -757,7 +757,7 @@ public sealed class ReliabilityTests
         await harness.Service.StartAsync(default); await Until(() => harness.Service.Snapshot.RestartRequired);
         Assert.Equal(1, opens); Assert.False(harness.Service.ExecuteTask!.IsCompleted); release.Set();
         await Until(() => opens == 2 && !harness.Service.Snapshot.StorageUnavailable); Assert.False(harness.Service.Snapshot.RestartRequired);
-        await harness.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); blocked?.Dispose();
+        await harness.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); blocked?.Dispose();
     }
 
     [Fact] public async Task FirstHeartbeatWaitsForSuccessfulOpen()
@@ -768,7 +768,7 @@ public sealed class ReliabilityTests
             factory: (path, root, token, owner) =>
             {
                 Interlocked.Increment(ref opens); blocked.Wait(token);
-                return new Journal(path, root, token, TimeSpan.FromSeconds(3), owner);
+                return new Journal(path, root, token, TimeSpan.FromSeconds(30), owner);
             });
         await h.Service.StartAsync(default);
         try
@@ -779,7 +779,7 @@ public sealed class ReliabilityTests
             using var beat = JsonDocument.Parse(h.Posts.First(p => p.Route == "heartbeat").Body);
             Assert.False(beat.RootElement.GetProperty("storageUnavailable").GetBoolean());
         }
-        finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     private sealed class UpdatingUser() : User("old", "auth", "reset")
@@ -850,7 +850,7 @@ public sealed class ReliabilityTests
                 Assert.Single(warning.RootElement.GetProperty("adminUserHashes").EnumerateArray()).GetString());
             Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(false)] [InlineData(true)]
@@ -909,7 +909,7 @@ public sealed class ReliabilityTests
             Assert.Equal(2, queries);
             Assert.Empty(h.Service.Snapshot.AdminUserHashes);
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); adapter.StopRoster(); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); adapter.StopRoster(); }
     }
 
     [Fact] public async Task LiveLaneRecoversAfterThirtyMinuteStallWithoutRestart()
@@ -922,7 +922,7 @@ public sealed class ReliabilityTests
         try
         {
             int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
-            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && Beats() == 1);
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && Beats() == 1, 0.1);
             string boot = h.Service.Snapshot.BootId;
             // Refresh the roster before the heartbeat so no second lookup times out behind it.
             clock.Advance(TimeSpan.FromSeconds(580) - clock.GetElapsedTime(h.Service.Snapshot.AdminStamp));
@@ -949,7 +949,7 @@ public sealed class ReliabilityTests
             Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
             Assert.Equal("healthy", h.Service.Health().Health);
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task StuckLiveLaneRetainsAdminsThroughWarningButNotBeyondOneHour()
@@ -978,7 +978,7 @@ public sealed class ReliabilityTests
                 Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
             }
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(true)] [InlineData(false)]
@@ -1008,7 +1008,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => h.Posts.Count >= 3 && h.Service.Health().Health == "healthy");
             Assert.Equal("none", h.Service.Snapshot.ErrorCode);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(1)] [InlineData(2)]
@@ -1042,7 +1042,7 @@ public sealed class ReliabilityTests
             Assert.True(await retry);
             Assert.Equal("healthy", h.Service.Health().Health);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task SingleMissedHeartbeatKeepsHealthUntilAnotherExchangeFails()
@@ -1073,7 +1073,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => h.Service.Snapshot.ErrorCode == "none" && h.Service.Health().Health == "healthy");
             await MissOneHeartbeat();
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(false)] [InlineData(true)]
@@ -1102,7 +1102,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => SentEvents(h).Any() && h.Service.Snapshot.OutboxDepth == 0);
             Assert.Equal(inventoryFails ? "inventoryIncomplete" : "none", h.Service.Snapshot.ErrorCode);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task InvalidRelayOriginImmediatelyWithdrawsIdleHealth()
@@ -1122,7 +1122,7 @@ public sealed class ReliabilityTests
             Assert.Equal("not", h.Service.Health().Health);
             Assert.Equal("invalidConfiguration", h.Service.Snapshot.ErrorCode);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task SuccessfulHeartbeatCannotClearBindingFailure()
@@ -1146,7 +1146,7 @@ public sealed class ReliabilityTests
             clock.Advance(TimeSpan.FromMinutes(5));
             await Pump(clock, () => h.Posts.Count(p => p.Route == "bindings") == 2 && h.Service.Snapshot.ErrorCode == "none");
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task FailedRemovalChecksCountRoutesAndRetireIndividually()
@@ -1197,7 +1197,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => SentEvents(h).Count() >= 2);
             AssertOriginalAndRepair(SentEvents(h), received, null);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task OneDamagedTitleNeverReportsAStuckCallOverADay()
@@ -1232,7 +1232,7 @@ public sealed class ReliabilityTests
                 Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
             });
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory]
@@ -1267,7 +1267,7 @@ public sealed class ReliabilityTests
             Assert.True(Heartbeat.Age(clock, h.Service.Snapshot.RequiredFailureStamp) >= 600);
             Assert.Equal(failure == "roster" ? "adapterUnavailable" : "itemEvaluationFailed", h.Service.Snapshot.ErrorCode);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData("metadata")] [InlineData("audience")]
@@ -1325,7 +1325,7 @@ public sealed class ReliabilityTests
             Assert.Null(h.Service.Snapshot.OldestAdditionStamp);
             Assert.Equal("healthy", h.Service.Health().Health);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData("roster")] [InlineData("audience")]
@@ -1338,7 +1338,7 @@ public sealed class ReliabilityTests
         await h.Service.StartAsync(default);
         try
         {
-            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Posts.Any(p => p.Route == "heartbeat"));
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Posts.Any(p => p.Route == "heartbeat"), 0.1);
             // Start shortly before a heartbeat so the following one samples a sustained outage.
             await AdvanceTo(clock, h, clock.GetTimestamp(), 540);
             fake.Failure = failure;
@@ -1346,11 +1346,11 @@ public sealed class ReliabilityTests
             fake.Add(2); h.EmitAdd(2);
             if (failure == "audience") { fake.Add(6); h.EmitAdd(6); }
             string cause = failure == "roster" ? "adapterUnavailable" : "itemEvaluationFailed";
-            await Pump(clock, () => h.Service.Snapshot.RequiredFailureStamp != null && h.Service.Snapshot.ErrorCode == cause);
+            await Pump(clock, () => h.Service.Snapshot.RequiredFailureStamp != null && h.Service.Snapshot.ErrorCode == cause, 0.1);
             long since = h.Service.Snapshot.RequiredFailureStamp!.Value;
             await AdvanceTo(clock, h, since, 590);
             Assert.Equal("healthy", h.Service.Health().Health);
-            clock.Advance(TimeSpan.FromSeconds(600 - clock.GetElapsedTime(since).TotalSeconds));
+            clock.Advance(TimeSpan.FromSeconds(600) - clock.GetElapsedTime(since));
             Assert.Equal("not", h.Service.Health().Health);
             await AdvanceTo(clock, h, since, 720);
             using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
@@ -1364,14 +1364,15 @@ public sealed class ReliabilityTests
             Assert.Equal("live", alert.GetProperty("origin").GetString());
             Assert.False(alert.TryGetProperty("quiet", out _));
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     private static async Task AdvanceTo(Clock clock, ServiceHarness h, long start, int seconds)
     {
-        while (clock.GetElapsedTime(start).TotalSeconds < seconds)
+        TimeSpan step = TimeSpan.FromSeconds(5), left;
+        while ((left = TimeSpan.FromSeconds(seconds) - clock.GetElapsedTime(start)) > TimeSpan.Zero)
         {
-            clock.Advance(TimeSpan.FromSeconds(Math.Min(5, seconds - clock.GetElapsedTime(start).TotalSeconds)));
+            clock.Advance(left < step ? left : step);
             await Task.Delay(5);
         }
         await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
@@ -1417,7 +1418,7 @@ public sealed class ReliabilityTests
                 Assert.Empty(SentEvents(h));
             }
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(true)] [InlineData(false)]
@@ -1461,7 +1462,7 @@ public sealed class ReliabilityTests
             using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
             Assert.InRange(beat.RootElement.GetProperty("uncoveredAge").GetInt64(), 0, firstInstall ? 30 : 0);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(false)] [InlineData(true)]
@@ -1499,7 +1500,7 @@ public sealed class ReliabilityTests
             if (remove) Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
             else Assert.Contains(a.Id, h.Service.CoveredLibraries);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task RepeatingTheSameBaselinePrefixCannotHideAStall()
@@ -1523,21 +1524,21 @@ public sealed class ReliabilityTests
             fake.Failure = null;
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Service.Health().Health == "healthy");
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task IndependentHeartbeatKeepsLeaseAndLastKnownCountersWhileWorkerCannotProgress()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var blocked = new ManualResetEventSlim(); int opens = 0;
         using var h = new ServiceHarness(temp.Path, clock, new PluginConfiguration { Enabled = true, Secret = "fixture" }, factory: (path, root, token, owner) =>
-        { Interlocked.Increment(ref opens); blocked.Wait(); return new Journal(path, root, token, TimeSpan.FromSeconds(1), owner); });
+        { Interlocked.Increment(ref opens); blocked.Wait(); return new Journal(path, root, token, TimeSpan.FromSeconds(30), owner); });
         await h.Service.StartAsync(default); await Until(() => opens == 1);
         clock.Advance(TimeSpan.FromSeconds(29)); await Task.Delay(25); Assert.Empty(h.Posts);
         clock.Advance(TimeSpan.FromSeconds(1)); await Until(() => h.Posts.Count != 0);
         for (int i = 0; i < 4; i++) { clock.Advance(TimeSpan.FromMinutes(10)); await Pump(clock, () => h.Posts.Count >= i + 2); }
         var posts = h.Posts.ToArray(); Assert.All(posts, p => { using var j = JsonDocument.Parse(p.Body); Assert.Equal(3, j.RootElement.GetProperty("v").GetInt32()); Assert.Equal(1200, j.RootElement.GetProperty("leaseSeconds").GetInt32()); Assert.Equal(typeof(Plugin).Assembly.GetName().Version!.ToString(), j.RootElement.GetProperty("version").GetString()); });
         using var last = JsonDocument.Parse(posts[^1].Body); Assert.True(last.RootElement.GetProperty("progressAge").GetInt64() > 300);
-        blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
+        blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
     }
 
     [Fact] public async Task BindUsesOnlySessionUserRetainsAcrossRestartAndHealthHasExactShape()
@@ -1556,7 +1557,7 @@ public sealed class ReliabilityTests
             var rebind = controller.Bind(request, default); await Pump(clock, () => rebind.IsCompleted && h.Posts.Count(p => p.Route == "bindings") > reports); Assert.IsType<OkResult>(await rebind);
             await Pump(clock, () => h.Service.Health().Health == "healthy"); config.Secret = "rotated";
             Assert.Equal("not", h.Service.Health().Health); Assert.Equal(Identity.Hash("rotated"), h.Service.Health().SetupId);
-            await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
+            await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
         }
         using var reopened = OpenAfterStop(temp.Path); Assert.Single(reopened.State.Bindings);
     }
@@ -1581,7 +1582,7 @@ public sealed class ReliabilityTests
         }
         if (outbox)
         {
-            using var current = new Journal(path, Path.GetDirectoryName(path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+            using var current = new Journal(path, Path.GetDirectoryName(path)!, default, TimeSpan.FromSeconds(30), versioned: true);
             current.Commit(new Change { Kind = "notice", Notice = Event(100) with { Id = Id(1), QueuedAt = now, FirstSeenAt = now, At = now, SetupHash = Identity.Hash("fixture"), Audience = [UserHash] } });
         }
     }
@@ -1609,7 +1610,7 @@ public sealed class ReliabilityTests
             Assert.Equal(Id(2), Assert.Single(SentEvents(h)).GetProperty("id").GetString());
             Assert.InRange(clock.GetElapsedTime(ready, Assert.Single(eventTimes)), TimeSpan.Zero, TimeSpan.FromSeconds(2));
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task FiftyAdditionsOverThreeMinutesPostThroughoutTheBurstWithinTheSharedLimiter()
@@ -1643,7 +1644,7 @@ public sealed class ReliabilityTests
                 using var json = JsonDocument.Parse(p.Body); Assert.InRange(json.RootElement.GetProperty("events").GetArrayLength(), 1, 50);
             });
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task SimultaneousReadyResultsShareOnePostWithoutWaitingForLaterUnreadySignals()
@@ -1664,7 +1665,7 @@ public sealed class ReliabilityTests
             Assert.Equal(10, SentEvents(h).Count());
             Assert.Single(h.Posts, p => p.Route == "events");
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     private static async Task AdvanceClock(Clock clock, TimeSpan duration)
@@ -1709,7 +1710,7 @@ public sealed class ReliabilityTests
             Assert.True(clock.GetElapsedTime(retryAt) >= TimeSpan.FromSeconds(60));
             Assert.Equal(2, SentEvents(h).Select(e => e.GetProperty("id").GetString()).Distinct().Count());
         }
-        finally { release.TrySetResult(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.TrySetResult(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task FrequentEventBatchesAllowStaggeredBindingApprovalsBeforeTheirDeadlines()
@@ -1736,7 +1737,7 @@ public sealed class ReliabilityTests
             }
             Assert.Equal(10, h.Posts.Count(p => p.Route == "bindings"));
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task FifteenHundredQueuedCallbacksDrainWithoutReissuingCompletedReads()
@@ -1756,7 +1757,7 @@ public sealed class ReliabilityTests
             Assert.True(h.Service.Snapshot.IndexCount == 1501, $"index={h.Service.Snapshot.IndexCount}; reads={fake.Reads.Count}; distinct={fake.Reads.Distinct().Count()}; cause={h.Service.Snapshot.ErrorCode}");
             Assert.Equal(1500, fake.Reads.Where(id => id != Id(1)).Distinct().Count());
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task CoverageQuotaReaddKeepsOriginalAndRemovalHoldAndUncoversTheService()
@@ -1764,7 +1765,7 @@ public sealed class ReliabilityTests
         using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
         long now = clock.GetUtcNow().ToUnixTimeSeconds(); Seed(temp.Path, now, outbox: true);
         string setup = Identity.Hash("fixture");
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
             for (int i = 0; i < State.CoverageFolderCapacity / 2000; i++)
             {
                 string[] folders = Enumerable.Range(i * 2000 + 1, 2000).Select(Id).ToArray();
@@ -1787,9 +1788,9 @@ public sealed class ReliabilityTests
                 await Pump(clock, () => h.Service.Snapshot.ProgressStamp > barrier);
                 Assert.DoesNotContain(SentEvents(h), e => e.GetProperty("op").GetString() == "rm");
                 Assert.Empty(h.Service.CoveredLibraries); Assert.NotEqual("healthy", h.Service.Health().Health);
-                await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
+                await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
             }
-            finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+            finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
         }
         using var resumed = OpenAfterStop(temp.Path);
         Assert.Equal("pendingAdd", resumed.State.Notices[Id(100)].Stage);
@@ -1821,7 +1822,7 @@ public sealed class ReliabilityTests
                 if (restartMidRead)
                 {
                     // Stop while the metadata call is still pending: only journaled work survives.
-                    await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
+                    await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
                     using var saved = OpenAfterStop(temp.Path);
                     var pending = Assert.Single(saved.State.Notices.Values, n => n.Id == Id(2));
                     Assert.Equal("pendingAdd", pending.Stage); Assert.Equal("live", pending.Origin);
@@ -1837,7 +1838,7 @@ public sealed class ReliabilityTests
                     AssertOriginalAndRepair(SentEvents(h), receivedAt, null);
                 }
             }
-            finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+            finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
         }
         if (!restartMidRead) return;
         release.Reset();
@@ -1854,7 +1855,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => SentEvents(resumed).Count(e => e.GetProperty("op").GetString() == "add") >= 2);
             AssertOriginalAndRepair(SentEvents(resumed), receivedAt, originalId);
         }
-        finally { release.Set(); await resumed.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await resumed.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     private static void AssertOriginalAndRepair(IEnumerable<JsonElement> events, long receivedAt, string? originalId)
@@ -1882,7 +1883,7 @@ public sealed class ReliabilityTests
             Assert.DoesNotContain(SentEvents(h), e => e.GetProperty("op").GetString() == "add");
             Assert.Single(SentEvents(h), e => e.GetProperty("op").GetString() == "summary");
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task HungIdsDoesNotBlockCapturedLiveWorkOrCreateASecondCensusThread()
@@ -1901,7 +1902,7 @@ public sealed class ReliabilityTests
             Assert.Equal("live", Assert.Single(SentEvents(h), e => e.GetProperty("op").GetString() == "add").GetProperty("origin").GetString());
             Assert.Equal(1, fake.Entered); Assert.Empty(h.Service.CoveredLibraries); Assert.Contains(h.Service.Snapshot.ErrorCode, new[] { "libraryStalled", "requiredCallTimeout" });
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task RepairedRelayResumesEventsAfterFifteenMinutesWithoutWorkerRestart()
@@ -1923,7 +1924,7 @@ public sealed class ReliabilityTests
             clock.Advance(TimeSpan.FromMinutes(1)); await Pump(clock, () => attempts == 2 && h.Service.Snapshot.OutboxDepth == 0);
             Assert.Equal(boot, h.Service.Snapshot.BootId); Assert.False(h.Service.ExecuteTask!.IsCompleted);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task IndependentHeartbeatReportsStaleLoopWithBlockedSenderAndKnownCounters()
@@ -1940,7 +1941,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => h.Posts.Where(p => p.Route == "heartbeat").Any(p => { using var j = JsonDocument.Parse(p.Body); return j.RootElement.GetProperty("progressAge").GetInt64() > 300; }));
             Assert.Equal("not", h.Service.Health().Health); Assert.Equal(1, h.Service.Snapshot.OutboxDepth);
         }
-        finally { blocked.TrySetResult(new(HttpStatusCode.ServiceUnavailable)); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { blocked.TrySetResult(new(HttpStatusCode.ServiceUnavailable)); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public void ElapsedSliceBudgetStopsMetadataAndRemovalWorkBeforeTraversingTheQueue()
@@ -1965,7 +1966,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => h.Service.Snapshot.OutboxDepth > 0);
             Assert.True(clock.GetElapsedTime(start) < TimeSpan.FromSeconds(30));
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [WindowsFact] public async Task RealSharingViolationDuringMigrationReopensAfterLockRelease()
@@ -1979,7 +1980,7 @@ public sealed class ReliabilityTests
             await Until(() => h.Service.Snapshot.ErrorCode == "stateUnavailable"); blocker.Dispose();
             await Pump(clock, () => !h.Service.Snapshot.StorageUnavailable); Assert.False(h.Service.ExecuteTask!.IsCompleted);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task DelayedAdditionReadCannotResurrectAnItemRemovedBeforeItCompletes()
@@ -1999,7 +2000,7 @@ public sealed class ReliabilityTests
             await Until(() => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
             Assert.Equal(1, h.Service.Snapshot.IndexCount); Assert.DoesNotContain(SentEvents(h), e => e.GetProperty("op").GetString() == "add");
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task MoreThanTwentyExpiredSetupsAcrossRestartsCannotPoisonTheWorker()
@@ -2011,7 +2012,7 @@ public sealed class ReliabilityTests
             using var h = new ServiceHarness(temp.Path, clock, config, retry: (_, ct) => Task.Delay(10, ct));
             await h.Service.StartAsync(default);
             try { await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp() && !h.Service.Snapshot.StorageUnavailable && h.Service.Snapshot.StateBytes > 0); }
-            finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+            finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
         }
         using var j = OpenAfterStop(temp.Path);
         Assert.Single(j.State.Recoveries); Assert.Contains(Identity.Hash(config.Secret), j.State.Recoveries.Keys);
@@ -2023,7 +2024,7 @@ public sealed class ReliabilityTests
         var fake = new CompatFake { Libraries = [FixtureLibrary(0)], BlockOp = "ids", Block = release }; fake.Add(1);
         int opens = 0, minute = 0, failedPosts = 0;
         using var h = new ServiceHarness(temp.Path, clock, new PluginConfiguration { Enabled = true, Secret = "fixture" }, compat: fake,
-            factory: (path, root, token, owner) => ++opens <= 2 ? throw new IOException("private-state-path", unchecked((int)0x80070020)) : new Journal(path, root, token, TimeSpan.FromSeconds(3), owner, versioned: true),
+            factory: (path, root, token, owner) => ++opens <= 2 ? throw new IOException("private-state-path", unchecked((int)0x80070020)) : new Journal(path, root, token, TimeSpan.FromSeconds(30), owner, versioned: true),
             retry: (_, ct) => Task.Delay(1, ct), send: async (request, ct) =>
             {
                 if (request.RequestUri!.Segments[^1] != "events") return ApprovalResponse(request);
@@ -2045,7 +2046,7 @@ public sealed class ReliabilityTests
             Assert.DoesNotContain(SentEvents(h), e => e.GetProperty("op").GetString() == "add");
             Assert.Single(SentEvents(h).Where(e => e.GetProperty("op").GetString() == "summary").Select(e => e.GetProperty("e").GetString()).Distinct());
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task ThreeHourScanNeverPromotesItsDiscoveryToLive()
@@ -2063,7 +2064,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "summary"));
             Assert.DoesNotContain(SentEvents(h), e => e.GetProperty("op").GetString() == "add");
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task DroppedCallbacksUncoverAtReceiptAndHeartbeatAcknowledgesOnlyReportedDrops()
@@ -2083,7 +2084,7 @@ public sealed class ReliabilityTests
             clock.Advance(TimeSpan.FromMinutes(10)); await Pump(clock, () => h.Service.Snapshot.Dropped == 0);
             Assert.Contains(h.Posts.Where(p => p.Route == "heartbeat"), p => { using var json = JsonDocument.Parse(p.Body); return json.RootElement.GetProperty("droppedSinceLast").GetInt64() >= 2; });
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(-3600)] [InlineData(3600)]
@@ -2100,11 +2101,11 @@ public sealed class ReliabilityTests
             long first = Assert.Single(SentEvents(h)).GetProperty("firstSeenAt").GetInt64();
             clock.Jump(TimeSpan.FromSeconds(seconds)); clock.Advance(TimeSpan.FromSeconds(1));
             await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
-            await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
+            await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
             using var j = OpenAfterStop(temp.Path);
             var original = j.State.Notices[Id(100)]; Assert.True(original.Folded || original.EnqueuedSeq <= j.State.Health.QuietThroughSeq); Assert.Equal(first, original.FirstSeenAt); Assert.Equal("live", original.Origin); Assert.False(Rules.Audible(original, clock.GetUtcNow().ToUnixTimeSeconds()));
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public void ProvenanceCannotBeRefreshedAndSetupPruningRollsBackAtomically()
@@ -2134,7 +2135,7 @@ public sealed class ReliabilityTests
         using var h = new ServiceHarness(temp.Path, clock, new PluginConfiguration { Enabled = true, Secret = "fixture" }, compat: fake);
         await h.Service.StartAsync(default);
         try { await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8))); }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
         using var restored = OpenAfterStop(temp.Path);
         Assert.All(restored.State.Index.Values, t => Assert.Equal(new[] { Id(9) }, t.Folders));
     }
@@ -2154,7 +2155,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
             Assert.Equal("not", h.Service.Health().Health); Assert.NotNull(h.Service.Snapshot.UncoveredStamp); Assert.Equal("inventoryIncomplete", h.Service.Snapshot.ErrorCode);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task HeartbeatRefreshesVerifiedAdminsWhileTheProcessingLoopIsBlocked()
@@ -2173,7 +2174,7 @@ public sealed class ReliabilityTests
             using var last = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
             Assert.Equal(new[] { "abcdef1234567890" }, last.RootElement.GetProperty("adminUserHashes").EnumerateArray().Select(v => v.GetString()));
         }
-        finally { blocked.TrySetResult(new(HttpStatusCode.ServiceUnavailable)); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { blocked.TrySetResult(new(HttpStatusCode.ServiceUnavailable)); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task AnUncoveredReceiptCannotBePromotedByMovingBeforeFolderResolution()
@@ -2192,7 +2193,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "summary"));
             Assert.DoesNotContain(SentEvents(h), e => e.GetProperty("op").GetString() == "add");
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public void CachedSummaryEntitlementKeepsItsActualEvaluationTimestampOnTheWire()
@@ -2220,7 +2221,7 @@ public sealed class ReliabilityTests
             if (rotationFirst) { await Pump(clock, () => h.Service.Snapshot.SetupHash == Identity.Hash("rotated")); clock.Jump(TimeSpan.FromSeconds(correction)); }
             clock.Advance(TimeSpan.FromSeconds(1)); await Pump(clock, () => h.Service.Snapshot.SetupHash == Identity.Hash("rotated") && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
         using var j = OpenAfterStop(temp.Path);
         Assert.Contains(j.State.Bindings.Values, b => b.SetupHash == Identity.Hash("fixture")); Assert.Contains(Identity.Hash("fixture"), j.State.Recoveries.Keys);
     }
@@ -2308,7 +2309,7 @@ public sealed class ReliabilityTests
             var addition = Assert.Single(SentEvents(h), e => e.GetProperty("op").GetString() == "add");
             Assert.InRange(addition.GetProperty("firstSeenAt").GetInt64(), corrected, corrected + 240); Assert.InRange(addition.GetProperty("at").GetInt64(), corrected, corrected + 240);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(1)] [InlineData(500)]
@@ -2333,7 +2334,7 @@ public sealed class ReliabilityTests
             Assert.Equal(victims == 500 ? 499 : victims, h.Service.Snapshot.Bindings.Count(b => b.UserHash == UserHash)); Assert.Equal(victims == 500 ? 1 : 70, h.Service.Snapshot.Bindings.Count(b => b.UserHash == attacker));
             var replace = h.Service.Bind(Id(1000 + victims - 1), "attacker", attacker, default); await Pump(clock, () => replace.IsCompleted); Assert.False(await replace);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(false, false, false)] [InlineData(true, false, false)] [InlineData(false, true, false)] [InlineData(true, true, false)]
@@ -2343,7 +2344,7 @@ public sealed class ReliabilityTests
         using var temp = new TempDirectory(); var clock = new Clock(); long now = clock.GetUtcNow().ToUnixTimeSeconds();
         string setup = Identity.Hash("fixture"), attacker = "bbbbbbbbbbbbbbbb";
         Seed(temp.Path, now);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
         {
             for (int i = 0; i < (atCapacity ? 499 : 64); i++) j.Commit(new Change { Kind = "binding", Binding = new(Id(1000 + i), "victim", attacker, setup, now, j.State.Seq + 1) });
             j.Commit(new Change { Kind = "binding", Binding = new(Id(999), "victim", UserHash, setup, now, j.State.Seq + 1) });
@@ -2373,7 +2374,7 @@ public sealed class ReliabilityTests
         });
         running = h; await h.Service.StartAsync(default);
         try { await Pump(clock, () => victimReported && SentEvents(h).Any()); Assert.Equal(summary ? "summary" : "add", Assert.Single(SentEvents(h)).GetProperty("op").GetString()); }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); await Task.WhenAll(refreshes).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); await Task.WhenAll(refreshes).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task RetainedSetupStillSubmitsItsSummaryAfterRotationAndAnExpiredAddition()
@@ -2396,7 +2397,7 @@ public sealed class ReliabilityTests
             clock.Advance(TimeSpan.FromMinutes(31)); await Pump(clock, () => !submittedWith.IsEmpty);
             Assert.Equal("fixture", Assert.Single(submittedWith)); Assert.Single(SentEvents(h), e => e.GetProperty("op").GetString() == "summary");
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(true, -3600)] [InlineData(true, 3600)] [InlineData(false, -3600)] [InlineData(false, 3600)]
@@ -2413,17 +2414,17 @@ public sealed class ReliabilityTests
                     if (!initialization) throw new IOException("private-state-path");
                     entered.TrySetResult(); release.Wait();
                 }
-                return new Journal(path, root, token, TimeSpan.FromSeconds(3), owner, versioned: true);
+                return new Journal(path, root, token, TimeSpan.FromSeconds(30), owner, versioned: true);
             }, retry: (_, ct) => { entered.TrySetResult(); return Task.Run(() => release.Wait(ct), ct); });
         await h.Service.StartAsync(default);
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3)); clock.Jump(TimeSpan.FromSeconds(-error)); long corrected = clock.GetUtcNow().ToUnixTimeSeconds(); release.Set();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30)); clock.Jump(TimeSpan.FromSeconds(-error)); long corrected = clock.GetUtcNow().ToUnixTimeSeconds(); release.Set();
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8))); fake.Add(2); h.EmitAdd(2);
             await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "add"));
             Assert.InRange(Assert.Single(SentEvents(h), e => e.GetProperty("op").GetString() == "add").GetProperty("firstSeenAt").GetInt64(), corrected, corrected + 240);
         }
-        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task BindWaitsForRelayAcceptanceAndFailureIsRetryable()
@@ -2450,7 +2451,7 @@ public sealed class ReliabilityTests
             var retry = controller.Bind(new(Id(100), "profile"), default);
             await Pump(clock, () => retry.IsCompleted); Assert.IsType<OkResult>(await retry);
         }
-        finally { release.TrySetResult(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { release.TrySetResult(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task SixtyFiveProfilesSurviveBindingAndRestartAndAllHaveEntitledSummaries()
@@ -2470,7 +2471,7 @@ public sealed class ReliabilityTests
                 }
                 await Pump(clock, () => h.Service.Snapshot.Bindings.Length == 65);
             }
-            finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+            finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
         }
         using var j = OpenAfterStop(temp.Path);
         Assert.Equal(65, j.State.Bindings.Count);
@@ -2512,7 +2513,7 @@ public sealed class ReliabilityTests
             Assert.DoesNotContain(h.Service.Snapshot.Bindings, b => b.Registration == Id(stale ? 1200 : 1000));
             if (stale) Assert.Contains(h.Service.Snapshot.Bindings, b => b.Registration == Id(1000));
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public async Task RejectedAdmissionAtCapacityPreservesEveryDurableApproval()
@@ -2538,7 +2539,7 @@ public sealed class ReliabilityTests
             await Pump(clock, () => bind.IsCompleted); Assert.False(await bind);
             Assert.Equal(roster.Order(), h.Service.Snapshot.Bindings.Select(b => b.Registration).Order());
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Theory] [InlineData(false, false)] [InlineData(true, false)] [InlineData(false, true)]
@@ -2546,7 +2547,7 @@ public sealed class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock(); long now = clock.GetUtcNow().ToUnixTimeSeconds();
         string setup = Identity.Hash("fixture"); Seed(temp.Path, now, binding: true);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
         {
             j.Commit(new Change { Kind = "binding", Binding = new(Id(1000), "profile", UserHash, setup, now, j.State.Seq + 1) });
             var e = new Engine(j, new Model(), Identity.ServerKey("fixture")); var recovery = e.BeginRecovery(setup, now - 301);
@@ -2566,7 +2567,7 @@ public sealed class ReliabilityTests
             });
         await h.Service.StartAsync(default);
         try { await Pump(clock, () => SentEvents(h).Any()); Assert.Equal("summary", Assert.Single(SentEvents(h)).GetProperty("op").GetString()); }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     [Fact] public void RecoveryAdditionSurvivesACompleteCensusWhileApprovalIsPending()
@@ -2589,7 +2590,7 @@ public sealed class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock(); long now = clock.GetUtcNow().ToUnixTimeSeconds();
         string setup = Identity.Hash("fixture"); Seed(temp.Path, now, binding: true);
-        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(30), versioned: true))
         {
             var engine = new Engine(j, new Model(), Identity.ServerKey("fixture"));
             var recovery = engine.BeginRecovery(setup, now - 601);
@@ -2626,8 +2627,8 @@ public sealed class ReliabilityTests
             Assert.Equal(Enumerable.Range(0, queuedProfiles).Select(i => "profileB" + i).Prepend("profile").Order(), SentEvents(h).Where(e => e.GetProperty("op").GetString() == "summary").Select(e => e.GetProperty("profile").GetString()).Order());
         }
         finally {
-            release.TrySetResult(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
-            await Task.WhenAll(refreshes).WaitAsync(TimeSpan.FromSeconds(4));
+            release.TrySetResult(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30));
+            await Task.WhenAll(refreshes).WaitAsync(TimeSpan.FromSeconds(30));
         }
     }
 
@@ -2655,7 +2656,7 @@ public sealed class ReliabilityTests
             var retry = h.Service.Bind(Id(999), "profile", UserHash, default);
             await Pump(clock, () => retry.IsCompleted); Assert.True(await retry);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(30)); }
     }
 
     private static string[] RosterKeys(HttpRequestMessage request, IEnumerable<string> registrations) =>
@@ -2679,9 +2680,11 @@ public sealed class ReliabilityTests
         var result = new NotificationsController(service, Proxy<IServerApplicationHost>((_, _) => "fixture"));
         result.ControllerContext = new() { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(user is null ? new ClaimsIdentity() : new ClaimsIdentity([new Claim("Jellyfin-UserId", user.Value.ToString("N"))], "Jellyfin")) } }; return result;
     }
+    // Real-time limits only bound a hang. GitHub's Intel Mac can take tens of
+    // times longer than a developer machine for the same step.
     internal static async Task Until(Func<bool> predicate)
     {
-        var until = DateTime.UtcNow.AddSeconds(8);
+        var until = DateTime.UtcNow.AddSeconds(60);
         while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); await Task.Delay(5); }
     }
     private static async Task Poll(Action action) => await Until(() => { try { action(); return true; } catch (LibraryPendingException) { return false; } });
@@ -2696,12 +2699,14 @@ public sealed class ReliabilityTests
             catch (IOException) when (DateTime.UtcNow < until) { Thread.Sleep(20); }
         }
     }
-    internal static async Task Pump(Clock clock, Func<bool> predicate)
+    // The library lanes work in real time. Tests that count on when a later
+    // heartbeat falls use a small step, so a busy machine adds little virtual time.
+    internal static async Task Pump(Clock clock, Func<bool> predicate, double step = 1)
     {
         // Only bounds a real hang. Hundreds of reads at about ten milliseconds a
         // step already take four seconds on a fast machine.
         var until = DateTime.UtcNow.AddSeconds(60);
-        while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); clock.Advance(TimeSpan.FromSeconds(1)); await Task.Delay(5); }
+        while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); clock.Advance(TimeSpan.FromSeconds(step)); await Task.Delay(5); }
     }
     internal sealed class Clock : TimeProvider
     {
@@ -2833,9 +2838,9 @@ public sealed class ReliabilityTests
                 if (method.Name == "remove_ItemUpdated") Updated -= (EventHandler<ItemChangeEventArgs>)args![0]!;
                 return null;
             }), adapter ?? Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
-                () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
+                () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(30), retry, clock, tasks, openJournal: factory);
         }
-        public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3))); Relay.Dispose(); }
+        public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(30))); Relay.Dispose(); }
     }
     public class Dispatch : DispatchProxy
     {
