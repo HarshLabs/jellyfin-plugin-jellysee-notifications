@@ -375,6 +375,15 @@ public sealed class Engine
     }
     public void AdvanceRemovals(long now, Action<string> error)
     {
+        // A comparison can re-index a restored file without an ItemAdded
+        // callback, including across a restart between indexing and retirement.
+        foreach (var held in State.Notices.Values.Where(n => n.Stage == "pendingRemove").ToArray())
+        {
+            if (!State.Index.TryGetValue(held.Id!, out var title) || title.Life != held.Life) continue;
+            var departed = held.Folders.Except(title.Folders).ToArray();
+            if (departed.Length == 0) Retire(held.EventId);
+            else if (departed.Length != held.Folders.Length) Put(held with { Folders = departed, Quiet = true });
+        }
         // Durable pending adds hold only their own removal while metadata resolves.
         var readdHolds = Rules.PendingReadds(State.Notices.Values, State.Index);
         bool AwaitingReadd(Notice removal) => Restoring(removal, readdHolds);

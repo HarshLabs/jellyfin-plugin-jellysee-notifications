@@ -32,15 +32,18 @@ public sealed partial class ReliabilityTests
         await h.Service.StartAsync(default);
         try
         {
-            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            await h.StepUntil(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
             long start = clock.GetTimestamp();
             for (int i = 1; i <= count; i++)
             {
-                if (i == 101) await AdvanceTo(clock, h, start, 300);
-                if (i == 201) await AdvanceTo(clock, h, start, 600);
+                if (i is 101 or 201)
+                {
+                    await h.StepUntil(clock, () => h.Service.Snapshot.PendingCount == i - 1);
+                    await h.Step(clock, TimeSpan.FromSeconds(i == 101 ? 300 : 600) - clock.GetElapsedTime(start));
+                }
                 Assert.True(fake.Items.TryRemove(Id(i), out var item)); h.EmitRemove(item);
             }
-            await AdvanceTo(clock, h, start, 2400);
+            while (clock.GetElapsedTime(start).TotalSeconds < 2400) await h.Step(clock, TimeSpan.FromSeconds(10));
             var sent = Assert.Single(SentEvents(h));
             Assert.Equal(count == 1 ? "rm" : "rmbulk", sent.GetProperty("op").GetString());
             if (count > 1) Assert.Equal(count, sent.GetProperty("count").GetInt32());
@@ -98,5 +101,35 @@ public sealed partial class ReliabilityTests
         int errors = 0;
         await Until(() => { e.AdvanceRemovals(1700, _ => errors++); return errors >= 4; });
         Assert.NotNull(e.EvaluationFailure);
+    }
+
+    [Fact] public async Task ComparisonRestoreCancelsPendingRemovalWithoutCallback()
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock(), RefreshTasks(() => true));
+        var e = new Engine(j, lanes, "key");
+        e.Index(MovieTitle(1)); e.Remove(Id(1), Id(101), 1000, Setup);
+        e.AdvanceRemovals(1660, Assert.Fail);
+        e.IndexMany([MovieTitle(1)], j.State.Seq);
+        await e.Advance(1930, removals: true);
+        Assert.Empty(j.State.Notices);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task LateScanMatchCannotDistinguishEditions(bool anotherEdition)
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        var fake = new CompatFake { Digest = UserHash }; fake.Add(2); fake.Add(3);
+        using var lanes = new LibraryLanes(fake, "key", new Clock(), RefreshTasks(() => true));
+        var e = new Engine(j, lanes, "key");
+        e.Index(MovieTitle(1));
+        e.QueueAdd(Id(2), "Movie", Id(102), 1000, Setup);
+        if (anotherEdition) e.QueueAdd(Id(3), "Movie", Id(103), 1000, Setup);
+        await e.Advance(1001);
+        e.Remove(Id(1), Id(101), 1700, Setup);
+        await e.Advance(1701);
+        await e.Advance(1701, removals: true);
+        Assert.All(j.State.Notices.Values, n => Assert.StartsWith("pending", n.Stage));
+        Assert.All(j.State.Notices.Values, n => Assert.False(n.Quiet));
     }
 }
