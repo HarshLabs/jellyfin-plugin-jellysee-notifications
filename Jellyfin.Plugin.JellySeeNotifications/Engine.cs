@@ -39,13 +39,13 @@ public sealed class Engine
     private readonly FailureStreak failedAudiences = new();
     private sealed class FailureStreak
     {
-        private readonly Dictionary<string, long> failures = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string EventId, string Target), long> failures = new();
         private long lastSuccess = long.MinValue;
         internal bool Any => failures.Count != 0;
 
-        internal void Failed(string id, long stamp)
+        internal void Failed(string eventId, string target, long stamp)
         {
-            if (stamp >= lastSuccess) failures.TryAdd(id, stamp);
+            if (stamp >= lastSuccess) failures.TryAdd((eventId, target), stamp);
         }
 
         internal void Succeeded(long stamp)
@@ -59,9 +59,16 @@ public sealed class Engine
 
         internal long? Since(State state)
         {
-            foreach (string id in failures.Keys)
-                if (!state.Notices.ContainsKey(id)) failures.Remove(id);
-            return failures.Count >= 2 ? failures.Values.Min() : null;
+            // A restored addition and its quiet repair retire separately but check the same title.
+            string? first = null;
+            bool distinct = false;
+            foreach (var key in failures.Keys)
+            {
+                if (!state.Notices.ContainsKey(key.EventId)) { failures.Remove(key); continue; }
+                first ??= key.Target;
+                if (key.Target != first) distinct = true;
+            }
+            return distinct ? failures.Values.Min() : null;
         }
     }
     internal bool HasEvaluationFailures => failedReads.Any || failedAudiences.Any;
@@ -73,7 +80,7 @@ public sealed class Engine
             return reads is long r && audiences is long a ? Math.Min(r, a) : reads ?? audiences;
         }
     }
-    private T Evaluate<T>(Notice notice, FailureStreak failures, Func<T> read)
+    private T Evaluate<T>(Notice notice, FailureStreak failures, Func<T> read, string? bulkFolder = null)
     {
         try
         {
@@ -83,7 +90,8 @@ public sealed class Engine
         }
         catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException) && LookupFailed(ex))
         {
-            failures.Failed(notice.EventId, source.EvaluationStamp ?? clock.GetTimestamp());
+            string target = notice.Op == "add" ? notice.Id! : "folders:" + (bulkFolder ?? string.Join(':', notice.Folders));
+            failures.Failed(notice.EventId, target, source.EvaluationStamp ?? clock.GetTimestamp());
             throw;
         }
     }
@@ -363,7 +371,7 @@ public sealed class Engine
             if (now < window[^1].QueuedAt + 600 || !Rules.Bulk(window, folder)) continue;
             try
             {
-                var audience = Evaluate(window[0], failedAudiences, () => source.Audience(null, [folder], now));
+                var audience = Evaluate(window[0], failedAudiences, () => source.Audience(null, [folder], now), folder);
                 if (audience.Length == 0 && now - start < 1800) continue;
                 Notice bulk = new()
                 {

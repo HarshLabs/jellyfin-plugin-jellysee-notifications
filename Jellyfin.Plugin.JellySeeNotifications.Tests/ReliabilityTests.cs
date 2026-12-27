@@ -1015,6 +1015,57 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Fact] public async Task FailedRemovalChecksCountRoutesAndRetireIndividually()
+    {
+        using var temp = new TempDirectory(); using var journal = new Journal(temp.Path);
+        var clock = new Clock(); var fake = new CompatFake { Failure = "folders" };
+        using var lanes = new LibraryLanes(fake, "key", clock);
+        var engine = new Engine(journal, lanes, "key", clock);
+        async Task Fail(int number, int folder)
+        {
+            var removal = Event(number) with { Op = "rm", Folders = [Id(folder)], FirstSeenAt = 100 };
+            engine.Put(removal);
+            await Assert.ThrowsAsync<IOException>(() => Poll(() => engine.Freshen(removal, 1500)));
+            clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        await Fail(1, 8);
+        await Fail(2, 8);
+        Assert.Null(engine.EvaluationFailure);
+        await Fail(3, 9);
+        Assert.Equal(0L, engine.EvaluationFailure);
+        engine.Drop(Id(1));
+        Assert.Equal(clock.TimestampFrequency, engine.EvaluationFailure);
+        engine.Drop(Id(2));
+        Assert.Null(engine.EvaluationFailure);
+    }
+
+    [Fact] public async Task RestoredAdditionAndQuietRepairCountAsOneFailingTitle()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds());
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], Failure = "audience" }; fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            long received = clock.GetUtcNow().ToUnixTimeSeconds();
+            fake.Add(2); h.EmitAdd(2);
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "itemEvaluationFailed");
+            h.EmitRemove(fake.Items[Id(2)]); h.EmitAdd(2);
+            await AdvanceTo(clock, h, clock.GetTimestamp(), 660);
+            Assert.True(fake.LookupFailures > 2);
+            Assert.Null(h.Service.Snapshot.RequiredFailureStamp);
+            Assert.Equal("healthy", h.Service.Health().Health);
+
+            fake.Failure = null;
+            await Pump(clock, () => SentEvents(h).Count() >= 2);
+            AssertOriginalAndRepair(SentEvents(h), received, null);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task OneDamagedTitleNeverReportsAStuckCallOverADay()
     {
         using var temp = new TempDirectory(); var clock = new Clock();
@@ -2534,7 +2585,13 @@ public sealed class ReliabilityTests
         }
         internal bool AudienceAllowed = true;
         internal int AudienceCalls;
-        public string[] Audience(BaseItem? item, string[] folders, string serverKey) { CheckLookup("audience", item?.Id.ToString("N")); Interlocked.Increment(ref AudienceCalls); return AudienceAllowed ? [UserHash] : []; }
+        public string[] Audience(BaseItem? item, string[] folders, string serverKey)
+        {
+            if (item is null && Failure == "folders") throw new IOException();
+            CheckLookup("audience", item?.Id.ToString("N"));
+            Interlocked.Increment(ref AudienceCalls);
+            return AudienceAllowed ? [UserHash] : [];
+        }
         public Library[] Inventory() => FailInventory ? throw new IOException("private-library-path") : Libraries;
         public InventoryView ReadInventory() => new(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
         public IReadOnlyList<Guid> Ids(string libraryId) { if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
