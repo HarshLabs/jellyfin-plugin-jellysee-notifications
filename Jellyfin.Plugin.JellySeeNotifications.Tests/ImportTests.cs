@@ -9,6 +9,236 @@ namespace Jellyfin.Plugin.JellySeeNotifications.Tests;
 
 public sealed partial class ReliabilityTests
 {
+    private sealed class ImportLibrary : IDisposable
+    {
+        private readonly TempDirectory views = new();
+        private readonly MediaBrowser.Model.Entities.VirtualFolderInfo info = new() { Name = "Movies", ItemId = Id(8), Locations = [] };
+        private readonly CollectionFolder folder = new() { Id = Guid.Parse(Id(8)), PhysicalFolderIds = [] };
+        private readonly Dictionary<Guid, Folder> physical = [];
+        internal readonly CompatFake Fake = new();
+        internal readonly Clock Clock = new();
+
+        internal ImportLibrary()
+        {
+            var manager = Stub.Create<ILibraryManager>((method, args) => method.Name switch
+            {
+                "GetItemById" => (Guid)args![0]! == folder.Id ? folder : physical[(Guid)args[0]!],
+                "GetVirtualFolders" => new List<MediaBrowser.Model.Entities.VirtualFolderInfo> { info },
+                "GetItemIds" => Fake.Items.Values.Select(i => i.Id).ToArray(),
+                _ => throw new NotSupportedException()
+            });
+            Fake.InventorySource = new JellyfinCompat(manager, Stub.Create<IUserManager>((_, _) => null),
+                Stub.Create<MediaBrowser.Controller.IServerApplicationPaths>((_, _) => views.Path));
+            Location("one", Clock.GetUtcNow().UtcDateTime.AddDays(-1));
+            Film(1);
+        }
+
+        internal void Location(string name, DateTime added)
+        {
+            var root = new Folder { Id = Guid.NewGuid(), Path = "/" + name };
+            physical.Add(root.Id, root);
+            info.Locations = [.. info.Locations, root.Path];
+            folder.PhysicalFolderIds = [.. folder.PhysicalFolderIds, root.Id];
+            var dir = Directory.CreateDirectory(Path.Combine(views.Path, info.Name!));
+            var link = Path.Combine(dir.FullName, name + ".mblink");
+            File.WriteAllText(link, root.Path);
+            File.SetLastWriteTimeUtc(link, added);
+        }
+
+        internal void Film(int id, string location = "one")
+        {
+            Fake.Add(id);
+            Fake.Items[Id(id)].Path = $"/{location}/{id}.mkv";
+        }
+
+        public void Dispose() => views.Dispose();
+    }
+
+    [Theory, InlineData(true, false), InlineData(false, false), InlineData(false, true)]
+    public async Task RefreshOvertakesCompletedHistoryBeforeSealing(bool duringHistoryRead, bool completesDuringComparison)
+    {
+        using var temp = new TempDirectory(); using var lib = new ImportLibrary();
+        using var release = new ManualResetEventSlim();
+        var clock = lib.Clock;
+        var last = FinishedScan(clock);
+        bool running = false; Action? start = null, finish = null;
+        var status = TaskCompletionStatus.Cancelled;
+        TaskResult ReadHistory()
+        {
+            var sampled = last;
+            if (duringHistoryRead && last.Status == TaskCompletionStatus.Completed)
+            {
+                running = true; start!();
+                last = new() { Status = status };
+                running = false; finish!();
+            }
+            return sampled;
+        }
+        if (!duringHistoryRead) { lib.Fake.BlockOp = "ids"; lib.Fake.Block = release; }
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: lib.Fake,
+            tasks: RefreshTasks(() => running, f => finish = f, f => start = f, () => status, last: ReadHistory));
+        await h.Service.StartAsync(default);
+        try
+        {
+            if (!duringHistoryRead)
+            {
+                await Pump(clock, () => lib.Fake.Entered > 0);
+                running = true; start!();
+                if (completesDuringComparison)
+                {
+                    status = TaskCompletionStatus.Completed;
+                    running = false; finish!();
+                    release.Set();
+                    await h.StepUntil(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+                    Assert.Equal(2, lib.Fake.Queries.Count);
+                    Assert.Empty(SentEvents(h));
+                    return;
+                }
+                release.Set();
+                await h.StepUntil(clock, () => h.Service.Snapshot.IndexCount == 1);
+                Assert.Empty(h.Service.CoveredLibraries);
+                running = false; finish!();
+            }
+            await h.StepUntil(clock, () => h.Service.Snapshot.IndexCount == 1 && h.Service.Snapshot.UncoveredStamp == null);
+            Assert.Empty(h.Service.CoveredLibraries);
+            running = true; start!();
+            lib.Film(2); h.EmitAdd(2);
+            status = TaskCompletionStatus.Completed;
+            running = false; finish!();
+            await h.StepUntil(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Equal(2, h.Service.Snapshot.IndexCount);
+            Assert.Empty(SentEvents(h));
+        }
+        finally { release.Set(); await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public async Task CompletedHistorySealsFirstComparisonAndNextFilmIsAudible()
+    {
+        using var temp = new TempDirectory(); using var lib = new ImportLibrary();
+        var clock = lib.Clock;
+        var last = FinishedScan(clock);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: lib.Fake,
+            tasks: RefreshTasks(() => false, last: () => last));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await h.StepUntil(clock, () => h.Service.Snapshot.IndexCount == 1);
+            Assert.Single(lib.Fake.Queries);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            lib.Film(2); h.EmitAdd(2);
+            await h.StepUntil(clock, () => SentEvents(h).Any());
+            var film = Assert.Single(SentEvents(h));
+            Assert.Equal(Id(2), film.GetProperty("id").GetString());
+            Assert.Equal("live", film.GetProperty("origin").GetString());
+            Assert.False(film.TryGetProperty("quiet", out _));
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Theory, InlineData("Cancelled"), InlineData("Failed"), InlineData("Aborted"), InlineData("missing"),
+        InlineData("older"), InlineData("equal"), InlineData("unreadable")]
+    public async Task UnprovenHistoryWaitsSilentlyForCompletedScan(string reason)
+    {
+        using var temp = new TempDirectory(); using var lib = new ImportLibrary();
+        var clock = lib.Clock;
+        var last = FinishedScan(clock);
+        lib.Location("two", last.StartTimeUtc.AddMinutes(reason == "older" ? 1 : reason == "equal" ? 0 : -1));
+        if (Enum.TryParse<TaskCompletionStatus>(reason, out var status)) last.Status = status;
+        int historyReads = 0;
+        TaskResult? ReadHistory()
+        {
+            Interlocked.Increment(ref historyReads);
+            return reason switch { "missing" => null, "unreadable" => throw new IOException(), _ => last };
+        }
+        bool running = false; Action? start = null, finish = null;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: lib.Fake,
+            tasks: RefreshTasks(() => running, f => finish = f, f => start = f, last: ReadHistory));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await h.StepUntil(clock, () => h.Service.Snapshot.IndexCount == 1);
+            for (int i = 0; i < 5; i++)
+            {
+                await h.Step(clock, TimeSpan.FromMinutes(10));
+                await h.Step(clock, TimeSpan.FromSeconds(1));
+            }
+            Assert.Single(lib.Fake.Queries);
+            Assert.Equal(1, historyReads);
+            Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
+            Assert.Empty(h.Service.CoveredLibraries);
+            Assert.Equal("healthy", h.Service.Health().Health);
+            using var beat = System.Text.Json.JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.Equal(0, beat.RootElement.GetProperty("uncoveredAge").GetInt64());
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+            running = true; start!();
+            lib.Film(2, "two"); h.EmitAdd(2);
+            await h.Step(clock, TimeSpan.FromSeconds(10));
+            running = false; finish!();
+            await h.StepUntil(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Equal(2, h.Service.Snapshot.IndexCount);
+            Assert.Empty(SentEvents(h));
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task NewFolderNeedsHistoryAfterItsOwnShortcut(bool newer)
+    {
+        using var temp = new TempDirectory(); using var lib = new ImportLibrary();
+        var clock = lib.Clock;
+        var last = FinishedScan(clock);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: lib.Fake,
+            tasks: RefreshTasks(() => false, last: () => last));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await h.StepUntil(clock, () => h.Service.Snapshot.IndexCount == 1);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            lib.Location("two", clock.GetUtcNow().UtcDateTime);
+            lib.Film(2, "two");
+            // A scan can finish before the plugin first learns about the new folder.
+            if (newer) { last.StartTimeUtc = clock.GetUtcNow().UtcDateTime.AddSeconds(1); last.EndTimeUtc = last.StartTimeUtc.AddMinutes(1); }
+            await h.Step(clock, TimeSpan.FromSeconds(125));
+            await h.StepUntil(clock, () => h.Service.Snapshot.IndexCount == 2);
+            Assert.Equal(newer, h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Empty(SentEvents(h));
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task RestartDuringFirstScanNeedsFreshCompletion(bool shutdown)
+    {
+        using var temp = new TempDirectory(); using var lib = new ImportLibrary();
+        var clock = lib.Clock;
+        using (var first = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
+            compat: lib.Fake, tasks: RefreshTasks(() => true)))
+        {
+            await first.Service.StartAsync(default);
+            try { await first.StepUntil(clock, () => first.Service.Snapshot.IndexCount == 1); }
+            finally { await first.Service.StopAsync(default); }
+        }
+        var last = FinishedScan(clock);
+        if (shutdown) last.Status = TaskCompletionStatus.Aborted;
+        else { last.StartTimeUtc = last.StartTimeUtc.AddDays(-2); last.EndTimeUtc = last.EndTimeUtc.AddDays(-2); }
+        bool running = false; Action? start = null, finish = null;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: lib.Fake,
+            tasks: RefreshTasks(() => running, f => finish = f, f => start = f, last: () => last));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await h.StepUntil(clock, () => lib.Fake.Queries.Count >= 2 && h.Service.Snapshot.UncoveredStamp == null);
+            Assert.Empty(h.Service.CoveredLibraries);
+            running = true; start!();
+            lib.Film(2); h.EmitAdd(2);
+            running = false; finish!();
+            await h.StepUntil(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Equal(2, h.Service.Snapshot.IndexCount);
+            Assert.Empty(SentEvents(h));
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
     [Theory, InlineData(TaskCompletionStatus.Cancelled), InlineData(TaskCompletionStatus.Failed), InlineData(TaskCompletionStatus.Aborted)]
     public async Task PartialImportNeedsCompletedRefreshEvenAfterRestart(TaskCompletionStatus status)
     {
@@ -16,8 +246,7 @@ public sealed partial class ReliabilityTests
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
         fake.Add(1);
         bool running = true; Action? start = null, finish = null;
-        int requested = 0;
-        var tasks = RefreshTasks(() => running, f => finish = f, f => start = f, () => status, queue: () => requested++);
+        var tasks = RefreshTasks(() => running, f => finish = f, f => start = f, () => status);
         for (int session = 0; session < 2; session++)
         {
             using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake, tasks: tasks);
@@ -30,8 +259,7 @@ public sealed partial class ReliabilityTests
                 Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
                 clock.Advance(TimeSpan.FromMinutes(45)); await Tick(clock);
                 Assert.Equal("healthy", h.Service.Health().Health);
-                if (session == 0) { Assert.Equal(0, requested); continue; }
-                Assert.Equal(1, requested);
+                if (session == 0) continue;
                 running = true; start!();
                 fake.Add(2); h.EmitAdd(2); await Tick(clock);
                 status = TaskCompletionStatus.Completed;

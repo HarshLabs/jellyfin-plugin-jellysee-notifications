@@ -688,6 +688,7 @@ public sealed partial class ReliabilityTests
         var dir = Directory.CreateDirectory(Path.Combine(views.Path, "Movies"));
         File.WriteAllText(Path.Combine(dir.FullName, "one.mblink"), "/one");
         File.WriteAllText(Path.Combine(dir.FullName, "two.mblink"), "/two");
+        foreach (var link in dir.GetFiles("*.mblink")) link.LastWriteTimeUtc = DateTime.UnixEpoch;
         var info = new MediaBrowser.Model.Entities.VirtualFolderInfo { Name = "Movies", ItemId = Id(8), Locations = ["/one", "/two"] };
         var one = new Folder { Id = Guid.NewGuid(), Path = "/one" };
         var two = new Folder { Id = Guid.NewGuid(), Path = "/two" };

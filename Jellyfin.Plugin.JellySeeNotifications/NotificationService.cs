@@ -163,12 +163,14 @@ public sealed class NotificationService : BackgroundService
             }
     }
     private bool refreshEnded;
+    private long refreshGeneration;
     private void RefreshEnded(object? sender, TaskCompletionEventArgs args)
     {
         if (args.Task.ScheduledTask.Key != "RefreshLibrary") return;
         lock (coverageGate)
         {
             refreshEnded = true;
+            refreshGeneration++;
             foreach (var (id, baseline) in baselines)
             {
                 baseline.Refreshed = baseline.Observed.HasValue && args.Result.Status == TaskCompletionStatus.Completed;
@@ -537,6 +539,8 @@ public sealed class NotificationService : BackgroundService
         int emptyPolls = 0;
         long inventoryThrough = 0;
         long? inventoryStartedThrough = null;
+        long inventoryGeneration = 0;
+        Dictionary<string, Library>? lastInventory = null;
         var accessGeneration = lanes.Generation;
         bool readyRequested = false, inventoryComplete = false;
         HashSet<string> readingUpdates = new(StringComparer.Ordinal);
@@ -731,9 +735,10 @@ public sealed class NotificationService : BackgroundService
                             {
                                 inventoryChanged = false;
                                 inventoryStartedThrough = signalSequence;
+                                inventoryGeneration = refreshGeneration;
                             }
                         }
-                        var (view, result) = lanes.Inventory(baselines.Values.Any(b => b.Wait == BaselineWait.Running));
+                        var (view, result) = lanes.Inventory(baselines.Values.Any(b => b.Wait == BaselineWait.Running), lastInventory);
                         long through = inventoryStartedThrough.Value;
                         inventoryStartedThrough = null;
                         var previous = journal.State.Libraries.Values.Select(l => baselines.TryGetValue(l.Id, out var open)
@@ -755,9 +760,12 @@ public sealed class NotificationService : BackgroundService
                                     ? prior.Locations.ToHashSet(StringComparer.Ordinal) : [];
                                 entering.UnionWith(mapped[next.Id].Where(r => !sealedRoots.Contains(Identity.Hash(r.Path))));
                             }
-                            bool requestRefresh = false;
                             lock (coverageGate)
                             {
+                                // A task can finish between the history read and registration.
+                                // Discard the older result and inventory together.
+                                if (inventoryGeneration != refreshGeneration) throw new LibraryPendingException();
+                                lastInventory = byId;
                                 var worker = lanes.RunningRefresh;
                                 foreach (var (id, baseline) in baselines)
                                 {
@@ -800,15 +808,13 @@ public sealed class NotificationService : BackgroundService
                                     if (next.BaselineComplete || baselines.ContainsKey(id)) continue;
                                     baselines.Add(id, new(next.Locations)
                                     {
-                                        Observed = worker == null ? null : timeProvider.GetUtcNow().UtcDateTime
+                                        Observed = worker == null ? null : timeProvider.GetUtcNow().UtcDateTime,
+                                        Refreshed = worker == null && result is { Status: TaskCompletionStatus.Completed } &&
+                                            view.NewestShortcutUtc.TryGetValue(next.DirectoryKey, out var newest) &&
+                                            result.StartTimeUtc > newest
                                     });
-                                    if (worker == null && mapped.Contains(id)) requestRefresh = true;
                                 }
                             }
-                            // Ask once for all newly registered baselines. Never restart
-                            // a cancelled task on each inventory or hold the callback lock.
-                            if (requestRefresh && lanes.Refresh is { State: TaskState.Idle } idle)
-                                tasks!.QueueScheduledTask(idle.ScheduledTask, new());
                             foreach (string id in retryAtInventory) reconciliation.Request(id);
                             retryAtInventory.Clear();
                             inventoryComplete = true;
@@ -829,7 +835,8 @@ public sealed class NotificationService : BackgroundService
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
                 bool inventoryPending = Due(inventoryAt, 120) || Volatile.Read(ref inventoryChanged);
                 bool CanCompare(Library l) => !retryAtInventory.Contains(l.Id) &&
-                    baselines.GetValueOrDefault(l.Id)?.Wait != BaselineWait.Running;
+                    (!baselines.TryGetValue(l.Id, out var open) || open.Wait == BaselineWait.None ||
+                        open.Wait == BaselineWait.FirstRefresh && (l.CoveredUntil > 0 || open.VerifiedEpoch != coverageEpoch));
                 if (!inventoryPending && scan is null && !lanes.Stuck && Due(libraryAt, 5) &&
                     ((retryFirst == null ? null : journal.State.Libraries.Values.FirstOrDefault(l => l.Id == retryFirst && CanCompare(l)))
                         ?? reconciliation.Next(journal.State.Libraries.Values.Where(CanCompare))) is { } folder)

@@ -247,19 +247,26 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         adapter?.StartRoster(clock);
         Census = new("census", clock); Live = new("live items", clock); repairs = new("daily audit", clock);
     }
-    internal IScheduledTaskWorker? Refresh => tasks?.ScheduledTasks.FirstOrDefault(t => t.ScheduledTask.Key == "RefreshLibrary");
+    private IScheduledTaskWorker? Refresh => tasks?.ScheduledTasks.FirstOrDefault(t => t.ScheduledTask.Key == "RefreshLibrary");
     internal IScheduledTaskWorker? RunningRefresh => Refresh is { State: not TaskState.Idle } worker ? worker : null;
     public bool ScanRunning => RunningRefresh != null;
     internal bool Stuck => Census.Stuck || Live.Stuck;
     internal bool Pending => Census.Pending || Live.Pending;
     internal bool Stalled => Census.Stalled || Live.Stalled;
-    internal (InventoryView View, TaskResult? Result) Inventory(bool checkCompletion = false) =>
+    internal (InventoryView View, TaskResult? Result) Inventory(bool checkCompletion = false, IReadOnlyDictionary<string, Library>? previous = null) =>
         Census.Poll("inventory:" + censusEpoch, () =>
         {
             var view = compat.ReadInventory();
-            // Jellyfin may read task history from disk on first access.
-            var result = checkCompletion && Refresh is { State: TaskState.Idle } worker ? worker.LastExecutionResult : null;
-            return (new InventoryView(view.Libraries.Select(l => l with { Locations = l.Locations.ToArray() }).ToArray(), view.Roots.ToArray()), result);
+            // Read history on this lane only for new locations or a missed completion.
+            // Jellyfin can load it from disk. Missing history does not invalidate inventory.
+            TaskResult? result = null;
+            if ((checkCompletion || view.Libraries.Any(l => previous == null || !previous.TryGetValue(l.Id, out var old) ||
+                !old.Locations.SequenceEqual(l.Locations))) && Refresh is { State: TaskState.Idle } worker)
+            {
+                try { result = worker.LastExecutionResult; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            return (view with { Libraries = view.Libraries.Select(l => l with { Locations = l.Locations.ToArray() }).ToArray(), Roots = view.Roots.ToArray() }, result);
         });
     internal IReadOnlyList<Guid> Ids(string folder, string pass = "")
     {

@@ -1388,9 +1388,9 @@ public sealed partial class ReliabilityTests
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }], Digest = scan ? "aaaaaaaaaaaaaaaa" : null,
             ReadyValue = scan, AudienceAllowed = scan };
         fake.Add(1);
-        bool running = false; Action? startRefresh = null, finish = null;
+        bool running = false;
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
-            compat: fake, tasks: RefreshTasks(() => running, f => finish = f, f => startRefresh = f, queue: () => { startRefresh!(); finish!(); }));
+            compat: fake, tasks: RefreshTasks(() => running, last: () => FinishedScan(clock)));
         await h.Service.StartAsync(default);
         try
         {
@@ -2303,15 +2303,21 @@ public sealed partial class ReliabilityTests
         Assert.True(lanes.ScanRunning); running = false; Assert.False(lanes.ScanRunning);
     }
 
+    private static TaskResult FinishedScan(Clock clock) => new()
+    {
+        Status = TaskCompletionStatus.Completed,
+        StartTimeUtc = clock.GetUtcNow().UtcDateTime.AddHours(-1),
+        EndTimeUtc = clock.GetUtcNow().UtcDateTime.AddMinutes(-30)
+    };
+
     private static ITaskManager RefreshTasks(Func<bool> running, Action<Action>? onCompletion = null,
         Action<Action>? onStart = null, Func<TaskCompletionStatus>? result = null, Func<double?>? progress = null,
-        Func<TaskState>? state = null, Func<TaskResult?>? last = null, Action? queue = null)
+        Func<TaskState>? state = null, Func<TaskResult?>? last = null)
     {
         var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
         var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_CurrentProgress" => progress?.Invoke(), "get_LastExecutionResult" => last?.Invoke(), "get_State" => state?.Invoke() ?? (running() ? TaskState.Running : TaskState.Idle), _ => throw new InvalidOperationException() });
         return Proxy<ITaskManager>((method, args) =>
         {
-            if (method.Name == "QueueScheduledTask") { queue?.Invoke(); return null; }
             if (method.Name == "get_ScheduledTasks") return new[] { worker };
             if (method.Name == "add_TaskExecuting")
                 onStart?.Invoke(() => ((EventHandler<Jellyfin.Data.Events.GenericEventArgs<IScheduledTaskWorker>>)args![0]!)(null, new(worker)));
@@ -2836,7 +2842,11 @@ public sealed partial class ReliabilityTests
         public InventoryView ReadInventory()
         {
             if (InventorySource != null) return InventorySource.ReadInventory();
-            var view = new InventoryView(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
+            var libraries = Inventory();
+            var view = new InventoryView(libraries, Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))])
+            {
+                NewestShortcutUtc = libraries.ToDictionary(l => l.DirectoryKey, _ => DateTime.UnixEpoch)
+            };
             Wait("inventory");
             return view;
         }
@@ -2874,6 +2884,7 @@ public sealed partial class ReliabilityTests
                 await Step(clock, TimeSpan.FromSeconds(1));
             }
         }
+        private readonly Dispatch taskManager;
         internal readonly NotificationService Service;
         internal readonly PluginConfiguration Config;
         internal readonly CompatFake Compat;
@@ -2891,8 +2902,8 @@ public sealed partial class ReliabilityTests
             Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null, IJellyfinCompat? adapter = null, Plugin? plugin = null)
         {
             Config = config; Compat = compat ?? new CompatFake();
-            Action? start = null, finish = null;
-            tasks ??= RefreshTasks(() => false, f => finish = f, f => start = f, queue: () => { start!(); finish!(); });
+            tasks ??= RefreshTasks(() => false, last: () => FinishedScan(clock));
+            taskManager = (Dispatch)tasks;
             Relay = new RelayClient(new Handler(async (request, ct) =>
             {
                 string body = await request.Content!.ReadAsStringAsync(ct); Posts.Enqueue((request.RequestUri!.Segments[^1], body));
@@ -2916,12 +2927,29 @@ public sealed partial class ReliabilityTests
             }), adapter ?? Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
                 () => plugin?.Configuration ?? config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
         }
-        public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3))); Relay.Dispose(); }
+        public void Dispose()
+        {
+            Service.Dispose();
+            Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3)));
+            Relay.Dispose();
+            // An adapter exception can be caught by the processing loop.
+            Assert.Null(taskManager.ForbiddenCall);
+        }
     }
     public class Dispatch : DispatchProxy
     {
         internal Func<MethodInfo, object?[]?, object?> Call = null!;
-        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => Call(targetMethod!, args);
+        internal string? ForbiddenCall;
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (this is ITaskManager && targetMethod!.Name is not ("get_ScheduledTasks" or "add_TaskExecuting" or
+                "remove_TaskExecuting" or "add_TaskCompleted" or "remove_TaskCompleted"))
+            {
+                ForbiddenCall = targetMethod.Name;
+                throw new InvalidOperationException(ForbiddenCall);
+            }
+            return Call(targetMethod!, args);
+        }
     }
     private static T Proxy<T>(Func<MethodInfo, object?[]?, object?> call) where T : class
     { var value = DispatchProxy.Create<T, Dispatch>(); ((Dispatch)(object)value).Call = call; return value; }

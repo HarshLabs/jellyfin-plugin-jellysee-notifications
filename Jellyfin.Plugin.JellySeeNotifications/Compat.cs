@@ -14,7 +14,11 @@ using Jellyfin.Plugin.JellySeeNotifications.Core;
 namespace Jellyfin.Plugin.JellySeeNotifications;
 
 public sealed record LibraryRoot(string Id, string Path, bool Resolved = true);
-public sealed record InventoryView(Library[] Libraries, LibraryRoot[] Roots);
+public sealed record InventoryView(Library[] Libraries, LibraryRoot[] Roots)
+{
+    // Temporary evidence for this inventory only. Never persist shortcut times.
+    internal Dictionary<string, DateTime> NewestShortcutUtc { get; init; } = new(StringComparer.Ordinal);
+}
 
 public interface IJellyfinCompat
 {
@@ -141,12 +145,15 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         var virtualFolders = library.GetVirtualFolders();
         if (directories.Length != virtualFolders.Count || directories.Length > 2000) throw new IOException("Incomplete library inventory");
         List<Library> inventory = [];
+        Dictionary<string, DateTime> newest = new(StringComparer.Ordinal);
         List<LibraryRoot> roots = [];
         foreach (var dir in directories)
         {
             var info = virtualFolders.SingleOrDefault(f => string.Equals(f.Name, Path.GetFileName(dir), StringComparison.Ordinal)) ?? throw new IOException("Incomplete library inventory");
-            int links = Directory.GetFiles(dir, "*", options).Count(p => Path.GetExtension(p).Equals(".mblink", StringComparison.OrdinalIgnoreCase));
-            if (info.Locations is null || links != info.Locations.Length || info.Locations.Length > 1024) throw new IOException("Incomplete library locations");
+            string key = Identity.Hash(Path.GetFileName(dir));
+            var links = Directory.GetFiles(dir, "*", options).Where(p => Path.GetExtension(p).Equals(".mblink", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (info.Locations is null || links.Length != info.Locations.Length || info.Locations.Length > 1024) throw new IOException("Incomplete library locations");
+            if (NewestShortcut(links) is { } latest) newest.Add(key, latest);
             string logicalId = Guid.TryParse(info.ItemId, out var id) ? id.ToString("N") : "";
             // A configured shortcut need not have a physical parent yet. Distinguish
             // that path in the existing fingerprint so resolution starts a silent
@@ -165,12 +172,28 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
                 roots.Add(new(logicalId, location, resolved));
                 locations.Add(Identity.Hash(resolved ? location : "\0" + location));
             }
-            inventory.Add(new(Identity.Hash(Path.GetFileName(dir)), logicalId, locations.Order().ToArray(), info.LibraryOptions?.Enabled ?? true, false));
+            inventory.Add(new(key, logicalId, locations.Order().ToArray(), info.LibraryOptions?.Enabled ?? true, false));
         }
         // Detect a mutation during either enumeration; never mistake a partial poll for a deletion.
         if (!directories.Order().SequenceEqual(Directory.GetDirectories(root, "*", options).Order())) throw new IOException("Unstable library inventory");
         this.roots = roots.ToArray();
-        return new(inventory.ToArray(), this.roots);
+        return new(inventory.ToArray(), this.roots) { NewestShortcutUtc = newest };
+    }
+    private static DateTime? NewestShortcut(string[] links)
+    {
+        DateTime? newest = null;
+        try
+        {
+            foreach (var link in links)
+            {
+                var written = File.GetLastWriteTimeUtc(link);
+                // A vanished file can return the Windows file-time epoch.
+                if (written <= DateTime.FromFileTimeUtc(0)) return null;
+                if (newest == null || written > newest) newest = written;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        return newest;
     }
     public IReadOnlyList<Guid> Ids(string libraryId)
     {
