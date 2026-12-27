@@ -31,18 +31,25 @@ public static class IterationLoop
 
 public sealed class ReconcileQueue
 {
-    private readonly Queue<Library> remaining = new();
+    private readonly Queue<string> remaining = new();
+    private readonly HashSet<string> scoped = new(StringComparer.Ordinal);
     private bool requested;
     public void Request() => requested = true;
-    // Called only when the current library scan finishes. Requests coalesce into
-    // one follow-up pass; neither its cursor nor the unvisited tail is discarded.
+    internal void Request(string id) => scoped.Add(id);
+    // Keep the unvisited tail, resolving each logical id against today's inventory.
     public Library? Next(IEnumerable<Library> current)
     {
-        if (remaining.Count == 0 && requested)
+        while (true)
         {
-            requested = false;
-            foreach (var library in current.OrderBy(l => l.Id)) remaining.Enqueue(library);
+            if (remaining.Count == 0 && (requested || scoped.Count != 0))
+            {
+                foreach (var library in current.Where(l => requested || scoped.Contains(l.Id)).OrderBy(l => l.Id))
+                    remaining.Enqueue(library.Id);
+                requested = false;
+                scoped.Clear();
+            }
+            if (!remaining.TryDequeue(out var id)) return null;
+            if (current.FirstOrDefault(l => l.Id == id) is { } next) return next;
         }
-        return remaining.TryDequeue(out var next) ? next : null;
     }
 }

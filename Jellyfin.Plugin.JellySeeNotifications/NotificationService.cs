@@ -4,6 +4,7 @@ using Jellyfin.Plugin.JellySeeNotifications.Core;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -103,18 +104,46 @@ public sealed class NotificationService : BackgroundService
             Volatile.Write(ref covered, covered.Add(folder)); return true;
         }
     }
-    private void Added(object? sender, ItemChangeEventArgs e) { if (Volatile.Read(ref enabled) && compat.IsTitle(e.Item)) Enqueue("add", e.Item, compat.TitleType(e.Item)); }
+    private readonly HashSet<string> dirtyLibraries = new(StringComparer.Ordinal);
+    private bool inventoryChanged;
+    private readonly Queue<string> updates = new();
+    private readonly HashSet<string> queuedUpdates = new(StringComparer.Ordinal);
+    private void FolderChanged(BaseItem item)
+    {
+        lock (coverageGate)
+        {
+            inventoryChanged = true;
+            if (dirtyLibraries.Count < 2000) dirtyLibraries.Add(item.Id.ToString("N"));
+        }
+    }
+    private void Added(object? sender, ItemChangeEventArgs e)
+    {
+        if (!Volatile.Read(ref enabled)) return;
+        if (compat.IsTitle(e.Item)) Enqueue("add", e.Item, compat.TitleType(e.Item));
+        if (e.Item is CollectionFolder) FolderChanged(e.Item);
+    }
     private void Removed(object? sender, ItemChangeEventArgs e)
     {
         if (!Volatile.Read(ref enabled)) return;
         if (compat.TitleType(e.Item) is { } type) Enqueue("rm", e.Item, type);
-        if (e.Item is Folder) Enqueue("dirty", e.Item, null);
+        if (e.Item is CollectionFolder) FolderChanged(e.Item);
+#if NET9_0
+        // 10.11 deletes descendants without raising ItemRemoved for them.
+        if (e.Item is Series or Season)
+            lock (coverageGate)
+                foreach (var root in MatchingRoots(e.Item.Path)) dirtyLibraries.Add(root.Id);
+#endif
     }
     private void Updated(object? sender, ItemChangeEventArgs e)
     {
         if (!Volatile.Read(ref enabled)) return;
-        if (compat.IsTitle(e.Item)) Enqueue("update", e.Item, compat.TitleType(e.Item));
-        if (e.Item is Folder) Enqueue("dirty", e.Item, null);
+        if (compat.IsTitle(e.Item))
+        {
+            string id = e.Item.Id.ToString("N");
+            lock (coverageGate)
+                if (queuedUpdates.Count < State.IndexCapacity && queuedUpdates.Add(id)) updates.Enqueue(id);
+        }
+        if (e.Item is CollectionFolder) FolderChanged(e.Item);
     }
     private void Enqueue(string op, BaseItem item, string? type)
     {
@@ -128,15 +157,22 @@ public sealed class NotificationService : BackgroundService
     }
     // Pure in-memory path matching captures the library at receipt without calling Jellyfin.
     // Roots never enter persistence, wire DTOs, logs or diagnostics.
-    private string ReceiptOrigin(string? path)
+    private IEnumerable<LibraryRoot> MatchingRoots(string? path)
     {
-        if (string.IsNullOrEmpty(path)) return "recovery";
-        string normalized = path.Replace('\\', '/').TrimEnd('/'); bool matched = false;
+        if (string.IsNullOrEmpty(path)) yield break;
+        string normalized = path.Replace('\\', '/').TrimEnd('/');
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         foreach (var root in libraryRoots)
         {
             string prefix = root.Path.Replace('\\', '/').TrimEnd('/');
-            if (!normalized.Equals(prefix, comparison) && !normalized.StartsWith(prefix + "/", comparison)) continue;
+            if (normalized.Equals(prefix, comparison) || normalized.StartsWith(prefix + "/", comparison)) yield return root;
+        }
+    }
+    private string ReceiptOrigin(string? path)
+    {
+        bool matched = false;
+        foreach (var root in MatchingRoots(path))
+        {
             matched = true; if (!covered.Contains(root.Id)) return "recovery";
         }
         return matched ? "live" : "recovery";
@@ -336,7 +372,7 @@ public sealed class NotificationService : BackgroundService
         string? oldestId = null;
         int emptyPolls = 0;
         bool readyRequested = false, inventoryComplete = false;
-        HashSet<string> updated = new(StringComparer.Ordinal);
+        HashSet<string> readingUpdates = new(StringComparer.Ordinal);
         bool Due(long? at, double seconds) => at is null || timeProvider.GetElapsedTime(at.Value).TotalSeconds >= seconds;
         await IterationLoop.Run(async () =>
         {
@@ -423,7 +459,7 @@ public sealed class NotificationService : BackgroundService
             for (int i = 0; i < signals && pendingSignals.Count != 0 && engine.BudgetAvailable(); i++)
             {
                 var signal = pendingSignals.Dequeue();
-                if (signal.Op is "add" or "update" && signal.Sequence < removedThrough.GetValueOrDefault(signal.Id)) { CompleteSignal(signal); continue; }
+                if (signal.Op == "add" && signal.Sequence < removedThrough.GetValueOrDefault(signal.Id)) { CompleteSignal(signal); continue; }
                 bool retry = false;
                 try
                 {
@@ -441,19 +477,11 @@ public sealed class NotificationService : BackgroundService
                     }
                     else if (signal.Op == "rm")
                     {
-                        removedThrough[signal.Id] = signal.Sequence; lanes.Invalidate(signal.Id); updated.Remove(signal.Id);
+                        removedThrough[signal.Id] = signal.Sequence; lanes.Invalidate(signal.Id); readingUpdates.Remove(signal.Id);
                         var removedFolders = journal.State.Index.TryGetValue(signal.Id, out var title) ? title.Folders : engine.HeldRemoval(signal.Id, signal.Setup)?.Folders;
                         if (removedFolders is null || removedFolders.Length == 0 || !removedFolders.All(signal.Coverage.Contains)) origin = "recovery";
                         engine.Remove(signal.Id, signal.EventId, signal.At, signal.Setup, origin, signal.ClockEpoch != Interlocked.Read(ref clockEpoch)); scan?.Known.Remove(signal.Id);
                     }
-                    else if (signal.Op == "update")
-                    {
-                        if (updated.Add(signal.Id)) lanes.Invalidate(signal.Id);
-                        if (journal.State.Notices.Values.Any(n => n.Id == signal.Id && n.Stage == "pendingAdd")) { engine.AdvanceAdds(now, code => { if (code == "requiredCallTimeout") Uncover(code); else SetError(code); }, signal.Id); readyRequested = true; }
-                        else if (journal.State.Index.ContainsKey(signal.Id) && lanes.Read(signal.Id, signal.At, now) is { } item) engine.Index(item.Title);
-                        updated.Remove(signal.Id);
-                    }
-                    else reconcileAt = null;
                 }
                 catch (LibraryPendingException) { pendingSignals.Enqueue(signal); retry = true; }
                 catch (LibraryCallException) { Uncover("requiredCallTimeout"); pendingSignals.Enqueue(signal); retry = true; }
@@ -463,6 +491,38 @@ public sealed class NotificationService : BackgroundService
             foreach (string id in removedThrough.Keys.Where(id => !pendingIds.Contains(id)).ToArray()) removedThrough.Remove(id);
             if (configured)
             {
+                lock (coverageGate)
+                {
+                    if (inventoryChanged) { inventoryAt = null; inventoryChanged = false; }
+                    foreach (string id in dirtyLibraries) reconciliation.Request(id);
+                    dirtyLibraries.Clear();
+                    // A second event during a read invalidates that sample too.
+                    for (int i = 0; i < 250 && readingUpdates.Count < State.Capacity && updates.TryDequeue(out var id); i++)
+                    {
+                        queuedUpdates.Remove(id);
+                        lanes.Invalidate(id);
+                        readingUpdates.Add(id);
+                    }
+                }
+                foreach (string id in readingUpdates.Take(250).ToArray())
+                {
+                    if (!engine.BudgetAvailable()) break;
+                    try
+                    {
+                        if (journal.State.Notices.Values.Any(n => n.Id == id && n.Stage == "pendingAdd"))
+                        {
+                            engine.AdvanceAdds(now, code => { if (code == "requiredCallTimeout") Uncover(code); else SetError(code); }, id);
+                            readyRequested = true;
+                        }
+                        else if (journal.State.Index.ContainsKey(id) && lanes.Read(id, now, now) is { } item)
+                            engine.Index(item.Title);
+                    }
+                    catch (LibraryPendingException) { continue; }
+                    catch (LibraryCallException) { Uncover("requiredCallTimeout"); }
+                    catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException or StatePersistenceException))
+                    { SetError("adapterUnavailable"); }
+                    readingUpdates.Remove(id);
+                }
                 if (Due(inventoryAt, 120) && engine.BudgetAvailable())
                 {
                     try

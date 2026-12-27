@@ -2301,6 +2301,7 @@ public sealed partial class ReliabilityTests
         internal readonly ConcurrentDictionary<string, BaseItem> Items = [];
         internal Library[] Libraries = [];
         internal volatile string? Failure;
+        internal WeakReference<string>? FailedId;
         internal bool FailInventory;
         internal int Polls;
         internal readonly ConcurrentQueue<string> Queries = new();
@@ -2312,9 +2313,9 @@ public sealed partial class ReliabilityTests
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
         private void Wait(string op) { if (BlockOp != op) return; Interlocked.Increment(ref Entered); ThreadId = Environment.CurrentManagedThreadId; Block!.Wait(); }
         internal void Add(int id) => Items[Id(id)] = new Movie { Id = Guid.ParseExact(Id(id), "N"), Path = Path.Combine(Path.GetTempPath(), "jellysee-fixture-library", id + ".mkv") };
-        public BaseItem? Get(string id) { if (Failure == "metadata" && id == Id(2)) throw new IOException(); var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
-        public string? TitleType(BaseItem item) => "Movie";
-        public bool IsTitle(BaseItem item) => true;
+        public BaseItem? Get(string id) { if (Failure == "metadata" && id == Id(2)) { FailedId = new(id); throw new IOException(); } var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
+        public string? TitleType(BaseItem item) => item is Movie ? "Movie" : item is MediaBrowser.Controller.Entities.TV.Series ? "Series" : null;
+        public bool IsTitle(BaseItem item) => TitleType(item) != null;
         public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, Digest, seq, life); }
         internal string[] AdminHashes = [UserHash];
         public string[] AdminUserHashes(string serverKey) => AdminHashes;
