@@ -524,25 +524,26 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
-        fake.Add(1); fake.Add(2);
+        for (int i = 1; i <= 200; i++) fake.Add(i);
         bool running = true; Action? complete = null;
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
             tasks: RefreshTasks(() => running, callback => complete = callback));
         await h.Service.StartAsync(default);
         try
         {
-            await Pump(clock, () => h.Service.Snapshot.IndexCount == 2);
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 200);
             clock.Advance(TimeSpan.FromMinutes(16));
             await Tick(clock);
             Assert.Single(fake.Queries);
-            fake.Add(3); h.EmitAdd(3);
+            Assert.Equal(200, fake.Reads.Count);
+            fake.Add(201); h.EmitAdd(201);
             running = false;
             if (completionEvent) complete!();
             else clock.Advance(TimeSpan.FromSeconds(121));
             await Tick(clock, 25);
             Assert.Contains(Id(8), h.Service.CoveredLibraries);
-            Assert.Equal(3, h.Service.Snapshot.IndexCount);
-            Assert.Equal(3, fake.Reads.Count);
+            Assert.Equal(201, h.Service.Snapshot.IndexCount);
+            Assert.Equal(201, fake.Reads.Count);
             Assert.Empty(SentEvents(h));
         }
         finally { await h.Service.StopAsync(default); }

@@ -805,7 +805,8 @@ public sealed class NotificationService : BackgroundService
                 var coverage = Volatile.Read(ref covered);
                 bool allCovered = inventoryComplete && journal.State.Libraries.Values.All(l => coverage.Contains(l.Id));
                 bool censusComplete = allCovered && scan is null;
-                if (inventoryComplete && audit == null && scan == null && journal.State.Index.Count > 0)
+                if (inventoryComplete && audit == null && scan == null && journal.State.Index.Count > 0 &&
+                    journal.State.Libraries.Values.Any(l => l.BaselineComplete))
                     audit = new DailyAudit(journal.State, Mono, now);
                 if (inventoryComplete && engine.BudgetAvailable() && !lanes.AuditStuck && audit is { } daily)
                 {
@@ -1074,7 +1075,10 @@ public sealed class NotificationService : BackgroundService
             began = stamp;
             // Restart at the current UTC slot so frequent restarts don't
             // continually sample only the first titles.
-            var ordered = state.Index.Keys.Order(StringComparer.Ordinal).ToArray();
+            var importing = state.Libraries.Values.Where(l => !l.BaselineComplete).Select(l => l.Id).ToHashSet(StringComparer.Ordinal);
+            var eligible = importing.Count == 0 ? state.Index.Keys
+                : state.Index.Values.Where(t => !t.Folders.Any(importing.Contains)).Select(t => t.Id);
+            var ordered = eligible.Order(StringComparer.Ordinal).ToArray();
             int offset = (int)(now % 86400 * ordered.Length / 86400);
             ids = [.. ordered.AsSpan(offset), .. ordered.AsSpan(0, offset)];
         }
