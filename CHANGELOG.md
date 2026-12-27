@@ -2,18 +2,16 @@
 
 ## 1.2.0.0
 
-- Compare library IDs every fifteen minutes and check for missed metadata
-  changes throughout the day. Playlist edits no longer trigger library scans.
-- Keep existing titles silent when you add a library or folder. On Jellyfin
-  10.11, check for missing episodes when a season or series disappears.
-- Recheck access before sending. Ready alerts can pass titles still waiting
-  for metadata. A failed lookup no longer consumes a recovery summary.
-- Group large deletions and allow a running scan up to thirty minutes to
-  confirm a move. A final deletion can still alert after a recent addition.
-- See when the relay last responded and what to do if alerts stop. Turning
-  notifications off, clearing the secret or uninstalling stops new requests.
-- Protect queued alerts during settings and storage failures. Allow large
-  files more time to load and keep plugin cleanup off the startup path.
+- Compare libraries every fifteen minutes and check metadata daily. On
+  Jellyfin 10.11, check for missed episode deletions too.
+- Import existing titles silently. The plugin requests a library scan if
+  needed and waits for a completed scan before finishing an import.
+- Recheck access before sending and combine overdue additions into one
+  summary per outage and bound profile.
+- Group large deletions. A running scan can hold each removal for up to
+  fifteen minutes. Restoring a title cancels its pending removal.
+- Show relay contact and recovery steps. Protect unreadable settings and
+  queued alerts across restarts and storage failures.
 - Jellyfin 10.11 uses 1.2.0.0 and Jellyfin 12 uses 1.2.0.1.
 
 ## 1.1.2.0

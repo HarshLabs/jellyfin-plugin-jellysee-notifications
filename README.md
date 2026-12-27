@@ -15,7 +15,10 @@ by JellySee's Webhook integration. The password input never displays a saved
 secret. Leave it blank to keep the saved value. The plugin trims surrounding
 whitespace and rejects secrets longer than 4,096 characters. A failed save
 leaves the previous settings active. If the settings file cannot be read,
-restore it and restart Jellyfin before replacing the settings.
+the page disables Save and the configuration API rejects changes. Stop
+Jellyfin, keep a copy of the damaged XML, restore a readable backup with
+the correct permissions and restart Jellyfin. On Unix, saves create a
+private file with at most owner read and write permissions.
 
 The page shows the last successful contact for this setup since startup
 and the last alert record accepted by the relay across setups. Acceptance
@@ -61,7 +64,8 @@ Readiness checks share a user list within a processing slice. Before sending,
 the worker checks Jellyfin visibility again for the batch. Jellyfin 10.11 and
 12.0 require a fresh roster for each batch because some policy changes are
 silent. On 12.1 and later the worker can reuse a roster for up to twenty
-seconds. User update events invalidate it. Library changes and changes to an
+seconds. User updates and deletions invalidate it. Deleting a user also
+removes their cached administrator access. Library changes and changes to an
 item being checked invalidate the corresponding delivery decisions.
 A verified empty audience is retried within a minute while the notice is
 eligible. Failed checks wait for another turn so other titles can proceed.
@@ -70,7 +74,9 @@ One processing loop owns notification state. Callbacks enqueue bounded signals
 with immutable receipt time and coverage. Census and live metadata calls run on
 separate fixed workers with bounded queues. A third worker handles only the daily
 metadata audit. A blocked audit does not prevent live work or membership checks.
-ID queries have a 120-second deadline and other calls have fifteen seconds. Pending calls yield the processing slice, whose work budget is two seconds.
+ID queries have 120 seconds and other calls have fifteen seconds from the
+start of execution. Queue time consumes neither budget. Pending calls yield
+the processing slice, whose work budget is two seconds.
 A separate heartbeat lane continues through blocked library, sender and state work.
 The durable journal records transitions before changing the index. Checksums,
 streaming reads, per-record limits, an atomic snapshot rename and a complete
@@ -88,7 +94,9 @@ state inside Jellyfin's plugin data path. Failed writes remove their temporary
 files, and bounded startup recovery reclaims abandoned random temporary entries.
 Transient adapter/database failures retain the loop, subscriptions and
 scan progress, report `adapterUnavailable`, and retry with exponential delays
-from one to sixty seconds. Shutdown cancellation remains separate.
+from one to sixty seconds. An isolated failed metadata update records a
+diagnostic without leaving a persistent adapter failure. Shutdown cancellation
+remains separate.
 State I/O runs on a dedicated thread with a ten-second base deadline.
 Replay and compaction get an additional second per 4 MiB of input.
 Host startup yields before I/O. Every state failure is supervised: after proven
@@ -104,23 +112,37 @@ Versions 1.1 and 1.2 share the same state format and directory under `v6/`.
 Only the released 1.0.1 root layout is imported, with notice
 provenance classified as recovery. Legacy files stay untouched for downgrade;
 re-upgrade resumes v6. Unreleased v4/v5 state is not imported.
+Before downgrading to 1.1.2, let the ready queue drain. If two outages
+overlap, 1.1.2 can leave the earlier summary waiting until it expires
+because it only sends summaries for the recovery it still tracks.
 See [storage details](docs/state-storage.md) for containment, atomic replacement,
 recovery and residual filesystem limits.
 
-The initial baseline indexes existing titles silently. New libraries and changes
-to the configured roots require a fresh baseline. Imports from a new root stay
-silent even if Jellyfin announces them before inventory catches up. If a library
-refresh is running, the plugin waits for it to end, then compares IDs again
-and skips titles already indexed for that library. Advancing Jellyfin task
-progress keeps that wait healthy. A new, empty baseline stays silent until
-a successful library refresh that started after discovery. Waiting for that
-first refresh to start does not count as an outage.
+The first comparison indexes existing titles silently. The plugin requests
+one Jellyfin library scan when it discovers new, mapped folders or unfinished
+imports and the scan task is idle. A scan already running counts. Cancelling
+still counts as running. Only a successful comparison after an observed
+**Completed** scan finishes the import, even for an empty library. An unchanged
+finished 1.1.x index needs no new baseline. Previously covered folders can
+resume live callbacks after comparison while a new folder imports silently.
+
+After a cancelled, failed or aborted scan the page still counts the library
+under “Libraries awaiting indexing”. Existing titles in the new folder stay
+silent. The plugin waits for the next scheduled or manual scan without
+repeatedly restarting a cancelled task. To finish sooner, run **Scan All
+Libraries** in Jellyfin and reopen the plugin page after comparison. A
+restart discards unfinished scan evidence and requests a scan again if idle.
+Waiting for a scan to start does not count as an outage. While it runs,
+advancing task progress counts toward the coverage health check.
 
 At startup and every fifteen minutes the plugin compares IDs using one unpaged
 `GetItemIds` query per library over its physical roots. If Jellyfin has mapped
 only some configured folders, those folders get coverage. The others import
 silently when Jellyfin maps them. A library with no physical roots remains
-uncovered. Failed comparisons retry for that library at the next inventory.
+uncovered. When a missing single root becomes available, its old empty
+comparison cannot authorize live alerts. Finished libraries take priority
+over first imports. A failed first import gets one immediate retry before
+the remaining libraries. Persistent failures retry at the next inventory.
 Each completed comparison renews coverage. The plugin reads unknown IDs and verifies missing titles globally
 before removing or rerouting them. Only logical CollectionFolder IDs appear in
 events. Comparisons preserve the unvisited libraries when new requests arrive.
@@ -131,7 +153,7 @@ season also requests one for its containing libraries because episode callbacks
 can be missing. Playlist and collection edits request none. Baseline and repair
 reads run in groups of up to 100, with changed index entries committed together.
 An audit spread over each day refreshes folder and provider fingerprints for
-updates missed by the callbacks.
+updates missed by the callbacks. A failed audit read skips only that item.
 
 Library inventory is checked every two minutes using `GetVirtualFolders()` plus
 strict directory enumeration and shortcut counts. Two consecutive complete empty
@@ -150,14 +172,20 @@ pass no more than thirty minutes old. `FirstSeenAt` never changes during retries
 Recovery and expired additions produce one generic, currently entitled summary per
 outage and bound profile, with no counts or titles. Empty/removals-only recovery is
 silent. Summary entitlement is checked again on every submission and retry.
-A failed lookup defers the summary. A verified empty result can replace an
+A failed lookup defers the summary. The worker waits for all expired
+batches to join the recovery before sealing it. If the title proving access
+disappears at handoff, the worker checks the remaining evidence again. A verified empty result can replace an
 earlier positive result after a lost acknowledgement.
 
 Title removals advance lifecycles, with twenty-four-hour tombstones and retained
 lifecycle counters. One removal can match one addition with a different ID,
 the same setup and type, and an equal nonempty provider fingerprint within
-ten minutes in either order. Both become quiet. Removals wait ten minutes
-and can wait up to thirty minutes during a library scan. Matching additions
+ten minutes in either order. Both become quiet. A deleted copy cannot
+silence a later deletion as a replacement. A same-ID restore in the same
+library cancels a pending removal throughout its hold. Removals normally
+wait ten minutes. A scan can extend this to fifteen minutes per title.
+A group spanning ten minutes then has five minutes left for checks and
+delivery before its oldest member reaches thirty minutes. Matching additions
 wait for the scan to end (up to thirty minutes), or for the ten-minute move
 window when no scan is running. Unremoved copies/editions alert
 normally, subject to the thirty-minute audible deadline. ItemUpdated re-evaluates
@@ -209,16 +237,18 @@ Diagnostics retain the combined queue depth.
 
 Ten minutes of failed roster lookups set `requiredCallStuck` and fail local
 health. Item reads and audience checks have separate ten-minute timers.
-Each requires failures on at least two distinct titles or folder routes with
-outstanding notices. Only a newer successful check of the same kind clears
+Each requires failures on at least two distinct titles with outstanding
+notices. Two failed removal checks count even in the same folder. Only a newer successful check of the same kind clears
 those failures. Daily repairs do not reset the timers. An unevaluated or
 failing addition also fails local health after twenty minutes while it
 can still alert. This alone does not trigger an administrator warning. A deliberate
 wait for a possible move or a verified empty audience does not count as a
-failure.
+failure. A verified empty audience still counts toward queue depth but
+does not age the oldest ready alert.
 
 A refresh of covered libraries does not count as lost coverage. During initial indexing,
-new progress resets the thirty-minute coverage timer.
+new progress resets the thirty-minute coverage timer. Time spent with
+notifications disabled does not carry over when they are enabled again.
 Individual alerts expire thirty minutes after observation for every audience.
 
 ## Bounds and known losses
@@ -266,6 +296,26 @@ capacity, or an unresolvable library configuration can delay or lose alerts; the
 app's own library checks remain the catch-up path. A removal shortly after a
 library path change can use the old indexed libraries for up to fifteen minutes.
 Observed matching moves are quiet; unobserved changes use the recovery rules.
+
+### Backup and rebuild after indexFull
+
+Reducing the library alone cannot clear the full-index flag. Rebuilding
+discards queued notices, device bindings, recovery history and lifecycle
+counters. Existing titles import silently.
+
+1. Reduce the total below 200,000 indexed titles and stop Jellyfin.
+2. Back up this plugin’s entire data directory under Jellyfin’s plugins
+   path, including any legacy files and the complete `v6` directory.
+   Keep the snapshot and journal together. Move the original data directory
+   intact outside the plugins path. Leave the plugin binaries and separate
+   configuration XML in place.
+3. Restart Jellyfin. Wait for a completed library scan and comparison,
+   then reopen the plugin page and check the indexed count. Reopen JellySee
+   on each device to renew registration and profile bindings.
+
+Restore a backup only with Jellyfin stopped. A missing journal suffix can
+look valid if it ends at a record boundary. The snapshot alone can omit
+required library or recovery records.
 
 ## Trust boundary and privacy
 

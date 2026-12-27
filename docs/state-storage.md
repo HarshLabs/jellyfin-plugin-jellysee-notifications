@@ -51,8 +51,7 @@ calls ExecuteAsync directly and returns after it yields an incomplete task, so a
 blocked state open cannot hold Jellyfin 10.11 host startup. .NET 10 additionally
 dispatches ExecuteAsync in Task.Run. Minimal-host tests exercise both the installed
 .NET 10 implementation and the .NET 9 synchronous-start algorithm invoking the
-actual service ExecuteAsync; this is a simulation of .NET 9 hosting semantics,
-not an execution on a .NET 9 runtime.
+actual service ExecuteAsync. The suite runs on both target runtimes.
 
 Every journal operation that accesses storage (initialization/recovery, commit,
 compaction and DiskBytes) is dispatched to one dedicated background thread.
@@ -107,9 +106,17 @@ schema/path churn. It uses the existing binary container and JSON records for
 optional add obligations and shared receipt coverage proofs. Import reads only
 the released 1.0.1 root layout and classifies its notice provenance as recovery.
 Legacy files remain untouched for downgrade. The migration marker is published
-only after a complete imported snapshot. An existing snapshot or nonempty
-journal takes precedence over a missing or empty marker. Import reads the
-legacy pair in place and publishes the resulting v6 snapshot atomically.
+only after a complete imported snapshot. A nonempty v6 journal always
+takes precedence over a missing or empty marker. So does an existing
+snapshot with one exception for interrupted 1.1.x copies. If both marker
+and v6 journal are absent or empty, the legacy journal is nonempty and
+the two snapshots match byte for byte, import resumes from the legacy
+pair. Import reads both files in place and publishes the v6 snapshot
+atomically.
+
+On a library rename the plugin writes replacement removal notices with
+the new route before recording the index reroute. Older v6 readers can
+then reconstruct the same group for a subsequent bulk removal.
 
 Compaction keeps the v6 file limits. After removing cached audiences, it
 reserves the exact space for notices and the footer. Excess library and
@@ -118,7 +125,10 @@ snapshot the writer appends and flushes those keyed replacements to the old
 log. After the snapshot is durable it replaces the log with just that suffix.
 Replay discards the prefix covered by the snapshot and trailing repetitions
 that made no changes. The journal keeps half its capacity free for this
-transition. A complete inventory must fit a 28 MiB budget charged at 512 bytes
+transition. Stop Jellyfin and back up the snapshot and journal together.
+The v6 snapshot records no required length for the overflow suffix.
+Losing whole trailing transactions can silently lose rows even if the
+remaining checksums and snapshot footer validate. A complete inventory must fit a 28 MiB budget charged at 512 bytes
 per library plus 69 per location. This leaves space even for 200,000 recovery
 rows packed 200 per transaction and the next append. The v4/v5 layouts
 and re-add observation fields existed only in unreleased branch commits and have
@@ -132,7 +142,8 @@ the lost authority increments the dropped counter and triggers coverage invalida
 and reconciliation. Existing originals and re-add removal holds remain durable.
 Metadata evaluation resolves moves before folding uncovered originals into recovery,
 while keeping receipt provenance immutable. Bulk journal replay and the engine
-use the same pending-work exclusion rule. See the reliability plan's Decisions
+retain the v6 exclusion for pending re-adds inside the move window.
+The live worker also waits for a later same-ID restore while a removal is held. See the reliability plan's Decisions
 for the downgrade/re-upgrade workflow.
 
 All readers use `FileAccess.Read` and `FileShare.Read | FileShare.Delete`;
@@ -207,4 +218,4 @@ and replacement cleanup, and bounded crash-temporary recovery. They run on macOS
 ARM64 here. Both CI and release validation now run the full test suite on
 Windows x64/arm64, Linux x64/arm64 and macOS arm64/x64. This local execution does
 not establish results for other runners. The matrix builds both frameworks and
-executes tests on .NET 10, including the simulated .NET 9 startup algorithm.
+executes tests on both .NET 9 and .NET 10.
