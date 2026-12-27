@@ -393,45 +393,52 @@ public sealed class Engine
             }
             else if (!n.Quiet && !Rules.Audible(n, now)) Put(n with { Quiet = true });
         }
+        bool scanning = source.ScanRunning;
+        bool Held(Notice n) => now - n.QueuedAt < (scanning ? 1800 : Rules.MoveWindow);
+        HashSet<(string?, string, int)> reserved = [];
         // Keep a whole ten-minute window until every member can be upgrade-checked. This avoids
         // splitting a burst at the exact ten-minute boundary and missing the >200 threshold.
         foreach (var route in State.Notices.Values.Where(n => n.Stage == "pendingRemove").SelectMany(n => n.Folders.Select(f => (Folder: f, Setup: n.SetupHash, n.Origin, n.Quiet))).Distinct().ToArray())
         {
             string folder = route.Folder;
-            if (!BudgetAvailable()) { WorkPending = true; break; }
+            if (!BudgetAvailable()) { WorkPending = true; return; }
             var candidates = State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n) && n.SetupHash == route.Setup && n.Origin == route.Origin && n.Quiet == route.Quiet && n.Folders.Contains(folder)).OrderBy(n => n.QueuedAt).ToArray();
-            if (candidates.Length == 0) continue;
-            long start = candidates[0].QueuedAt;
-            var window = candidates.Where(n => n.QueuedAt <= start + 600).ToArray();
-            if (now < window[^1].QueuedAt + 600 || !Rules.Bulk(window, folder)) continue;
-            try
+            // Skip isolated earlier removals. Reserve every qualifying window even if
+            // an audience is pending, so its middle cannot drain as singles.
+            for (int i = 0; i + 200 < candidates.Length; i++)
             {
-                var audience = Evaluate(window[0], failedAudiences, () => source.Audience(null, [folder], now), folder);
-                if (audience.Length == 0 && now - start < 1800) continue;
-                Notice bulk = new()
+                long start = candidates[i].QueuedAt;
+                if (candidates[i + 200].QueuedAt > start + Rules.MoveWindow) continue;
+                int end = i + 201;
+                while (end < candidates.Length && candidates[end].QueuedAt <= start + Rules.MoveWindow) end++;
+                var window = candidates[i..end];
+                i = end - 1;
+                foreach (var member in window) reserved.Add((member.Id, member.SetupHash, member.Life));
+                if (Held(window[^1])) continue;
+                try
                 {
-                    EventId = window[0].EventId, Op = "rmbulk", Stage = "outbox", Folders = [folder], Count = window.Length,
-                    QueuedAt = start, ReadyAt = now, EnqueuedSeq = window.Min(n => n.EnqueuedSeq), FirstSeenAt = window.Min(n => n.FirstSeenAt), Origin = route.Origin, Quiet = route.Quiet, At = source.AudienceEvaluatedAt(null, [folder], now), Life = checked(Life(folder) + 1), Audience = audience, SetupHash = window[0].SetupHash
-                };
-                // A compact, deterministic rewrite consumes the complete window atomically.
-                EnsureOutboxSlot();
-                journal.Commit(new Change() { Kind = "bulk", ExcludePendingReadds = true, Notice = bulk, Key = (start + 600).ToString(System.Globalization.CultureInfo.InvariantCulture) }, new() { Kind = "life", Lifecycle = new(folder, bulk.Life) });
-                if (audience.Length == 0) Drop(bulk.EventId);
+                    var audience = Evaluate(window[0], failedAudiences, () => source.Audience(null, [folder], now), folder);
+                    if (audience.Length == 0 && now - start < 1800) continue;
+                    Notice bulk = new()
+                    {
+                        EventId = window[0].EventId, Op = "rmbulk", Stage = "outbox", Folders = [folder], Count = window.Length,
+                        QueuedAt = start, ReadyAt = now, EnqueuedSeq = window.Min(n => n.EnqueuedSeq), FirstSeenAt = window.Min(n => n.FirstSeenAt), Origin = route.Origin, Quiet = route.Quiet, At = source.AudienceEvaluatedAt(null, [folder], now), Life = checked(Life(folder) + 1), Audience = audience, SetupHash = window[0].SetupHash
+                    };
+                    // A compact, deterministic rewrite consumes the complete window atomically.
+                    EnsureOutboxSlot();
+                    journal.Commit(new Change() { Kind = "bulk", ExcludePendingReadds = true, Notice = bulk, Key = (start + 600).ToString(System.Globalization.CultureInfo.InvariantCulture) }, new() { Kind = "life", Lifecycle = new(folder, bulk.Life) });
+                    if (audience.Length == 0) Drop(bulk.EventId);
+                }
+                catch (LibraryPendingException) { WorkPending = true; }
+                catch (LibraryCallException) { error("requiredCallTimeout"); }
+                catch (TooManyUsersException) { error("tooManyUsers"); return; }
+                catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
             }
-            catch (LibraryPendingException) { WorkPending = true; }
-            catch (LibraryCallException) { error("requiredCallTimeout"); }
-            catch (TooManyUsersException) { error("tooManyUsers"); return; }
-            catch (Exception ex) when (LookupFailed(ex)) { error("itemEvaluationFailed"); }
         }
-        foreach (var n in State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n) && now >= n.QueuedAt + 600).ToArray())
+        foreach (var n in State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n) && !Held(n)).ToArray())
         {
             if (!BudgetAvailable()) { WorkPending = true; break; }
-            // If still accumulating toward a bulk window, wait until its newest member's hold ends.
-            if (n.Folders.Any(f =>
-            {
-                var peers = State.Notices.Values.Where(p => p.Stage == "pendingRemove" && !AwaitingReadd(p) && p.SetupHash == n.SetupHash && p.Origin == n.Origin && p.Quiet == n.Quiet && p.Folders.Contains(f) && p.QueuedAt >= n.QueuedAt && p.QueuedAt <= n.QueuedAt + 600).ToArray();
-                return peers.Length > 200 && peers.Any(p => now < p.QueuedAt + 600);
-            })) continue;
+            if (reserved.Contains((n.Id, n.SetupHash, n.Life))) continue;
             try
             {
                 var audience = Evaluate(n, failedAudiences, () => source.Audience(null, n.Folders, now));

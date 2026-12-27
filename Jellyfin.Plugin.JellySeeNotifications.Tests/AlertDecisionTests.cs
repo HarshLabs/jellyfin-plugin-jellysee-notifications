@@ -59,6 +59,39 @@ public sealed partial class ReliabilityTests
         Assert.Equal(seq, j.State.Seq);
     }
 
+    [Fact] public async Task StaggeredBulkKeepsEveryMemberUntilNewestHoldEnds()
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock());
+        var e = new Engine(j, lanes, "key");
+        for (int i = 1; i <= 201; i++)
+        {
+            e.Index(MovieTitle(i));
+            e.Remove(Id(i), Id(1000 + i), i <= 100 ? 999 : i <= 200 ? 1000 : 1100, Setup);
+        }
+        await Poll(() => lanes.Audience(null, [Id(8)], 1601));
+        e.AdvanceRemovals(1601, Assert.Fail);
+        e.AdvanceRemovals(1701, Assert.Fail);
+        Assert.Equal(201, Assert.Single(j.State.Notices.Values, n => n.Op == "rmbulk").Count);
+        Assert.Single(j.State.Notices);
+    }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task RemovalWaitsForRefreshOrThirtyMinutes(bool finishes)
+    {
+        using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
+        bool running = true;
+        using var lanes = new LibraryLanes(new CompatFake(), "key", new Clock(), RefreshTasks(() => running));
+        var e = new Engine(j, lanes, "key");
+        e.Index(MovieTitle(1)); e.Remove(Id(1), Id(101), 1000, Setup);
+        await Poll(() => lanes.Audience(null, [Id(8)], 1601));
+        e.AdvanceRemovals(1601, Assert.Fail);
+        Assert.Equal("pendingRemove", j.State.Notices[Id(101)].Stage);
+        running = !finishes;
+        e.AdvanceRemovals(finishes ? 1700 : 2800, Assert.Fail);
+        Assert.Equal("outbox", j.State.Notices[Id(101)].Stage);
+    }
+
     [Fact] public async Task ReadyTailGetsTimeAcrossShortReadinessSlices()
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path);
