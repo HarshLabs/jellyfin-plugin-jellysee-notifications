@@ -371,6 +371,7 @@ public sealed class NotificationService : BackgroundService
         if (tasks != null) tasks.TaskCompleted += RefreshEnded;
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
+        var retryAtInventory = new HashSet<string>(StringComparer.Ordinal);
         engine.AdditionLost = lost =>
         {
             // A pending admission can precede its first metadata sample. With
@@ -435,7 +436,9 @@ public sealed class NotificationService : BackgroundService
             string stamp = Identity.Hash(config.Enabled + ":" + config.RelayOrigin + ":" + config.Secret);
             void Uncover(string cause, string? folder = null)
             {
-                SetError(cause); UncoverLibraries(folder); uncoveredStamp ??= Mono; reconciliation.Request();
+                SetError(cause); UncoverLibraries(folder); uncoveredStamp ??= Mono;
+                if (folder == null) reconciliation.Request();
+                else retryAtInventory.Add(folder);
                 if (configured) engine.BeginRecovery(Identity.Hash(config.Secret), now);
             }
             bool rosterPending = false;
@@ -626,6 +629,8 @@ public sealed class NotificationService : BackgroundService
                                             importing.Add(root);
                                 }
                             }
+                            foreach (string id in retryAtInventory) reconciliation.Request(id);
+                            retryAtInventory.Clear();
                             inventoryComplete = true;
                             if (error == "inventoryIncomplete") SetError("none");
                             if (ReconcileInventory(journal, engine, poll, now, setupHash))
@@ -643,7 +648,7 @@ public sealed class NotificationService : BackgroundService
                 }
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
                 bool inventoryPending = Due(inventoryAt, 120) || Volatile.Read(ref inventoryChanged);
-                if (!inventoryPending && scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)
+                if (!inventoryPending && scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values.Where(l => !retryAtInventory.Contains(l.Id))) is { } folder)
                 {
                     long changes;
                     lock (coverageGate) changes = importChanges.GetValueOrDefault(folder.Id);
@@ -714,7 +719,7 @@ public sealed class NotificationService : BackgroundService
                             journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
                             scan = null;
-                            if (inventoryComplete && !lanes.Stuck && error is "libraryStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
+                            if (inventoryComplete && retryAtInventory.Count == 0 && !lanes.Stuck && error is "libraryStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
                         }
                     }
                     catch (LibraryPendingException) { }

@@ -445,4 +445,33 @@ public sealed partial class ReliabilityTests
         }
         finally { await h.Service.StopAsync(default); }
     }
+
+    [Fact] public async Task FailedComparisonOnlyRetriesItsLibraryAtInventory()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        bool broken = true;
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0), new(Identity.Hash("other"), Id(9), [], true, false)],
+            Membership = id => id == Id(9) && broken ? throw new IOException() : [] };
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "reconcileFailed");
+            await Tick(clock, 40);
+            Assert.Equal(new[] { Id(8), Id(9) }, fake.Queries.ToArray());
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            fake.Add(1); h.EmitAdd(1);
+            await Pump(clock, () => SentEvents(h).Any());
+            Assert.Equal("live", Assert.Single(SentEvents(h)).GetProperty("origin").GetString());
+            clock.Advance(TimeSpan.FromSeconds(121));
+            await Pump(clock, () => fake.Queries.Count >= 3);
+            await Tick(clock);
+            Assert.Equal(new[] { Id(8), Id(9), Id(9) }, fake.Queries.ToArray());
+            broken = false;
+            clock.Advance(TimeSpan.FromSeconds(121));
+            await Pump(clock, () => h.Service.CoveredLibraries.Count == 2);
+            Assert.Equal(new[] { Id(8), Id(9), Id(9), Id(9) }, fake.Queries.ToArray());
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
 }
