@@ -11,7 +11,7 @@ public sealed class Journal : IDisposable
 {
     public const int MaxRecord = 128 * 1024;
     public const long MaxFile = 192L * 1024 * 1024;
-    private static readonly JsonSerializerOptions Json = new() { MaxDepth = 12, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+    private static readonly JsonSerializerOptions Json = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, MaxDepth = 12, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private StateDirectory files = null!;
     private readonly StateIoWorker io;
     private FileStream? writer;
@@ -135,6 +135,7 @@ public sealed class Journal : IDisposable
     private static void WriteLine(FileStream output, byte[] bytes) { output.Write(bytes); output.WriteByte((byte)'\n'); }
     private void Load(StateDirectory source)
     {
+        io.AllowTransfer(Math.Min(MaxFile, source.Length("snapshot.bin")) + Math.Min(MaxFile, source.Length("journal.ndjson")));
         using var snapshot = source.Read("snapshot.bin");
         if (snapshot is not null)
         {
@@ -245,6 +246,7 @@ public sealed class Journal : IDisposable
     }
     private void CompactCore()
     {
+        io.AllowTransfer(Math.Min(MaxFile, files.Length("snapshot.bin")) + (writer?.Length ?? 0));
         State.ValidateInvariants();
         var temp = files.Create("snapshot.tmp");
         try
@@ -252,9 +254,13 @@ public sealed class Journal : IDisposable
             using var output = temp.Stream;
             WriteLine(output, Encode(new Header(State.Seq, 3)));
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); long count = 0;
-            foreach (var c in State.Snapshot())
+            foreach (var record in State.Snapshot())
             {
                 io.Token.ThrowIfCancellationRequested();
+                // Handoff always samples access again. Mark discarded samples
+                // stale for the 1.1.1 reader, which otherwise trusts a recent At.
+                var c = record.Notice is { Audience.Length: > 0 } notice
+                    ? record with { Notice = notice with { Audience = [], At = 0 } } : record;
                 byte kind = c.Kind == "title" ? (byte)1 : c.Kind == "remove" && c.Tombstone!.UnannouncedAdd is null ? (byte)2 : c.Kind == "life" ? (byte)3 : (byte)0;
                 byte[] bytes = kind == 1 ? CompactCodec.Encode(c.Title!) : kind == 2 ? CompactCodec.Encode(c.Tombstone!) : kind == 3 ? CompactCodec.Encode(c.Lifecycle!) : Encode(new Entry(State.Seq, [c]));
                 output.WriteByte(kind); digest.AppendData([kind]);

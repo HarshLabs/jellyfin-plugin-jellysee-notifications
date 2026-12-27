@@ -13,6 +13,14 @@ internal sealed class StateIoWorker : IDisposable
     private readonly CancellationToken token;
     private readonly object stopGate = new();
     private readonly TimeSpan timeout;
+    // File metadata is read only on this worker. A slow stat still has
+    // the original deadline. Only replay and compaction extend it.
+    private long extraTicks;
+    internal void AllowTransfer(long bytes)
+    {
+        var extra = TimeSpan.FromSeconds(Math.Clamp(bytes, 0, 2 * Journal.MaxFile) / (4d * 1024 * 1024));
+        Interlocked.Exchange(ref extraTicks, Math.Max(extra.Ticks, Interlocked.Read(ref extraTicks)));
+    }
     private int abandoned;
     private int disposed;
     private int cleanupSucceeded;
@@ -48,6 +56,7 @@ internal sealed class StateIoWorker : IDisposable
         if (Volatile.Read(ref abandoned) != 0 || Volatile.Read(ref disposed) != 0)
             throw new StatePersistenceException(new IOException("State worker unavailable"));
         Token.ThrowIfCancellationRequested();
+        Interlocked.Exchange(ref extraTicks, 0);
         var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         work.Add(() =>
         {
@@ -58,7 +67,21 @@ internal sealed class StateIoWorker : IDisposable
                 _ = result.Task.Exception; // Observe late failures after abandonment too.
             }
         });
-        try { return result.Task.WaitAsync(timeout, Token).GetAwaiter().GetResult(); }
+        try
+        {
+            long allowed = 0;
+            TimeSpan remaining = timeout;
+            while (true)
+            {
+                try { return result.Task.WaitAsync(remaining, Token).GetAwaiter().GetResult(); }
+                catch (TimeoutException) when (!result.Task.IsCompleted && Interlocked.Read(ref extraTicks) > allowed)
+                {
+                    long next = Interlocked.Read(ref extraTicks);
+                    remaining = TimeSpan.FromTicks(next - allowed);
+                    allowed = next;
+                }
+            }
+        }
         catch (TimeoutException ex)
         {
             Abandon();
