@@ -938,7 +938,7 @@ public sealed class NotificationService : BackgroundService
                 {
                     try
                     {
-                        if (daily.Advance(lanes, engine, timeProvider, now)) audit = null;
+                        if (daily.Advance(lanes, engine, timeProvider, now, diagnostics.Record)) audit = null;
                     }
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (engine.LookupFailed(ex))
@@ -1304,13 +1304,14 @@ public sealed class NotificationService : BackgroundService
             position++;
             startSeq = null;
         }
-        public bool Advance(LibraryLanes lanes, Engine engine, TimeProvider time, long now)
+        public bool Advance(LibraryLanes lanes, Engine engine, TimeProvider time, long now, Action<string> record)
         {
             int due = (int)(ids.Length * Math.Min(1, time.GetElapsedTime(began).TotalDays));
             if (position < due)
             {
                 startSeq ??= engine.State.Seq;
                 var items = lanes.ReadBatch("audit", ids, position, Math.Min(100, due - position), now, audit: true);
+                if (items.Any(i => i.Failed)) record("reconcileFailed");
                 engine.IndexMany(items.Select(i => i.Item).OfType<ItemSnapshot>().Select(i => i.Title).Where(t => engine.State.Index.ContainsKey(t.Id)), startSeq.Value);
                 position += items.Length;
                 startSeq = null;

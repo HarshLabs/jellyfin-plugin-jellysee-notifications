@@ -8,7 +8,7 @@ namespace Jellyfin.Plugin.JellySeeNotifications;
 internal sealed class LibraryPendingException : Exception;
 internal sealed class LibraryCallException : Exception;
 internal sealed record ItemSnapshot(Title Title, bool Ready, string? Series);
-internal readonly record struct ItemRead(ItemSnapshot? Item, long Finished);
+internal readonly record struct ItemRead(ItemSnapshot? Item, long Finished, bool Failed = false);
 internal interface INotificationLibrary
 {
     ItemSnapshot? Read(string id, long queuedAt, long now);
@@ -42,9 +42,10 @@ internal sealed class LibraryLane : IDisposable
     private Request? active;
     private int disposed;
     private int completionPulse;
-    private sealed class Request(long started, TimeSpan deadline)
+    private sealed class Request(long queued, TimeSpan deadline)
     {
-        internal readonly long Started = started;
+        internal readonly long Queued = queued;
+        internal long Started;
         internal readonly TimeSpan Deadline = deadline;
         internal long Finished;
         internal bool Offered;
@@ -60,8 +61,8 @@ internal sealed class LibraryLane : IDisposable
             queue.Dispose();
         }) { IsBackground = true, Name = "JellySee " + name }.Start();
     }
-    internal bool Stuck => active is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) >= r.Deadline;
-    internal bool Stalled => active is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) > TimeSpan.FromMinutes(30);
+    internal bool Stuck => Volatile.Read(ref active) is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) >= r.Deadline;
+    internal bool Stalled => Volatile.Read(ref active) is { } r && !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) > TimeSpan.FromMinutes(30);
     internal int Count => requests.Count;
     internal long? LastFinished { get; private set; }
     // Called only by the processing loop. The old physical call retains its lane slot,
@@ -84,7 +85,7 @@ internal sealed class LibraryLane : IDisposable
     {
         foreach (string key in requests.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal) && k != keep).ToArray()) requests.Remove(key);
     }
-    internal bool Pending => !Stuck && (Interlocked.Exchange(ref completionPulse, 0) != 0 || requests.Values.Any(r => !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Started) < TimeSpan.FromMilliseconds(100)));
+    internal bool Pending => !Stuck && (Interlocked.Exchange(ref completionPulse, 0) != 0 || requests.Values.Any(r => !r.Result.Task.IsCompleted && clock.GetElapsedTime(r.Queued) < TimeSpan.FromMilliseconds(100)));
     internal T Poll<T>(string key, Func<T> call, TimeSpan? deadline = null)
     {
         if (Volatile.Read(ref disposed) != 0) throw new LibraryCallException();
@@ -102,18 +103,12 @@ internal sealed class LibraryLane : IDisposable
             }
             r = new(clock.GetTimestamp(), deadline ?? TimeSpan.FromSeconds(15));
             var request = r;
-            if (!queue.TryAdd(() =>
-            {
-                Volatile.Write(ref active, request);
-                try { var value = call(); request.Finished = clock.GetTimestamp(); Interlocked.Exchange(ref completionPulse, 1); request.Result.TrySetResult(value); }
-                catch (Exception ex) { request.Finished = clock.GetTimestamp(); Interlocked.Exchange(ref completionPulse, 1); request.Result.TrySetException(ex); _ = request.Result.Task.Exception; }
-                finally { Volatile.Write(ref active, null); }
-            })) throw new LibraryPendingException();
+            Enqueue(request, call);
             requests.Add(key, request);
         }
         if (!r.Result.Task.IsCompleted)
         {
-            if (clock.GetElapsedTime(r.Started) >= r.Deadline) { r.TimedOut = 1; throw new LibraryCallException(); }
+            if (Volatile.Read(ref active) == r && clock.GetElapsedTime(r.Started) >= r.Deadline) { r.TimedOut = 1; throw new LibraryCallException(); }
             throw new LibraryPendingException();
         }
         requests.Remove(key);
@@ -121,20 +116,34 @@ internal sealed class LibraryLane : IDisposable
         if (r.TimedOut != 0 || clock.GetElapsedTime(r.Started, r.Finished) >= r.Deadline) throw new LibraryCallException();
         return (T)r.Result.Task.GetAwaiter().GetResult()!;
     }
-    internal async Task<T> CallAsync<T>(Func<T> call, CancellationToken ct)
+    private void Enqueue<T>(Request request, Func<T> call)
     {
-        if (Volatile.Read(ref disposed) != 0 || Stuck) throw new LibraryCallException();
-        var request = new Request(clock.GetTimestamp(), TimeSpan.FromSeconds(15));
         if (!queue.TryAdd(() =>
         {
+            request.Started = clock.GetTimestamp();
             Volatile.Write(ref active, request);
             try { var value = call(); request.Finished = clock.GetTimestamp(); Interlocked.Exchange(ref completionPulse, 1); request.Result.TrySetResult(value); }
             catch (Exception ex) { request.Finished = clock.GetTimestamp(); Interlocked.Exchange(ref completionPulse, 1); request.Result.TrySetException(ex); _ = request.Result.Task.Exception; }
             finally { Volatile.Write(ref active, null); }
         })) throw new LibraryPendingException();
+    }
+    internal async Task<T> CallAsync<T>(Func<T> call, CancellationToken ct)
+    {
+        if (Volatile.Read(ref disposed) != 0 || Stuck) throw new LibraryCallException();
+        var request = new Request(clock.GetTimestamp(), TimeSpan.FromSeconds(15));
+        Enqueue(request, call);
         try
         {
-            var result = await request.Result.Task.WaitAsync(request.Deadline, clock, ct);
+            // The heartbeat must still escape a blocked predecessor.
+            while (!request.Result.Task.IsCompleted)
+            {
+                var running = Volatile.Read(ref active);
+                var remaining = running == null ? request.Deadline : running.Deadline - clock.GetElapsedTime(running.Started);
+                if (remaining <= TimeSpan.Zero && Stuck) throw new LibraryCallException();
+                try { await request.Result.Task.WaitAsync(remaining > TimeSpan.Zero ? remaining : request.Deadline, clock, ct); }
+                catch (TimeoutException) when (!request.Result.Task.IsCompleted && !Stuck) { }
+            }
+            var result = await request.Result.Task;
             if (clock.GetElapsedTime(request.Started, request.Finished) >= request.Deadline) throw new LibraryCallException();
             return (T)result!;
         }
@@ -179,6 +188,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         bool refresh = refreshTable;
         var result = Live.Poll("send:" + setup, () =>
         {
+            long began = clock.GetTimestamp();
             string[] table = adapter?.HandoffUsers(key, refresh) ?? compat.Users(key).ToArray();
             long sample = adapter?.SampleTime ?? queued;
             Dictionary<string, string[]> routes = new(StringComparer.Ordinal);
@@ -219,7 +229,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
                 }
                 catch (Exception ex) when (ex is not (OutOfMemoryException or TooManyUsersException or LibraryPendingException))
                 { decisions.Add(new(n, [], false, ex)); }
-                if (clock.GetElapsedTime(queued) >= TimeSpan.FromSeconds(1)) break;
+                if (clock.GetElapsedTime(began) >= TimeSpan.FromSeconds(1)) break;
             }
             return new Submission(table, decisions.ToArray(), now + (long)Math.Floor(clock.GetElapsedTime(queued, sample).TotalSeconds), generation);
         });
@@ -329,7 +339,9 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
             for (int i = start; i < start + count; i++)
             {
                 // A later title can hold the batch open across newer live failures.
-                results.Add(new(Describe(ids[i], now), clock.GetTimestamp()));
+                try { results.Add(new(Describe(ids[i], now), clock.GetTimestamp())); }
+                catch (Exception ex) when (audit && ex is not OutOfMemoryException)
+                { results.Add(new(null, clock.GetTimestamp(), Failed: true)); }
                 if (clock.GetElapsedTime(began) >= TimeSpan.FromSeconds(1)) break;
             }
             return results.ToArray();
