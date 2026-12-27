@@ -49,13 +49,15 @@ public sealed class Engine
             if (stamp >= lastSuccess) failures.TryAdd((eventId, target), stamp);
         }
 
-        internal void Succeeded(long stamp)
+        internal void Succeeded(long stamp, string? onlyEvent)
         {
             // A cached or late-collected sample cannot end a newer failure.
             if (stamp <= lastSuccess) return;
-            lastSuccess = stamp;
+            // Rechecking a known empty audience can resolve its own error,
+            // but does not prove that other failing alerts can leave.
+            if (onlyEvent == null) lastSuccess = stamp;
             foreach (var (id, since) in failures)
-                if (since < stamp) failures.Remove(id);
+                if (since < stamp && (onlyEvent == null || onlyEvent == id.EventId)) failures.Remove(id);
         }
 
         internal long? Since(State state, string? setup)
@@ -86,7 +88,8 @@ public sealed class Engine
         try
         {
             T result = read();
-            if (CurrentSetup == null || CurrentSetup == notice.SetupHash) failures.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp());
+            if (CurrentSetup == null || CurrentSetup == notice.SetupHash) failures.Succeeded(source.EvaluationStamp ?? clock.GetTimestamp(),
+                result is string[] { Length: 0 } ? notice.EventId : null);
             return result;
         }
         catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException) && LookupFailed(ex))
@@ -469,17 +472,11 @@ public sealed class Engine
         return n;
     }
     internal void InvalidateAudienceCursors() => summaryAudiences.Clear();
-    public Notice? Freshen(Notice n, long now)
+    internal Notice? Prepare(Notice n, long now)
     {
         if (!State.Notices.TryGetValue(n.EventId, out var current)) return null;
         n = ClockSafe(current);
-        if (n.Op == "summary")
-        {
-            // Always re-evaluate at submission, including retries. Unknown must never replace a verified audience.
-            var audience = RecoveryAudience(n, now);
-            var freshSummary = n with { At = audience.At, Audience = audience.Users }; Put(freshSummary);
-            return freshSummary;
-        }
+        if (n.Op == "summary") return n;
         if (n.Op == "add" && n.Folded) { RecoverAddition(n, now); Retire(n.EventId); return null; }
         if (!Rules.Audible(n, now) && !n.Quiet && n.Op == "add")
         {
@@ -487,6 +484,21 @@ public sealed class Engine
             Retire(n.EventId); return null;
         }
         if (!Rules.Audible(n, now)) n = n with { Quiet = true };
+        return n;
+    }
+
+    // Standalone refresh and production batch handoff share expiry and folding.
+    public Notice? Freshen(Notice n, long now)
+    {
+        if (Prepare(n, now) is not { } prepared) return null;
+        n = prepared;
+        if (n.Op == "summary")
+        {
+            // Always re-evaluate at submission, including retries. Unknown must never replace a verified audience.
+            var audience = RecoveryAudience(n, now);
+            var freshSummary = n with { At = audience.At, Audience = audience.Users }; Put(freshSummary);
+            return freshSummary;
+        }
         if (!Rules.Stale(n.At, now)) return n;
         if (n.Op == "rmlibrary") { var freshLibrary = n with { At = now }; Put(freshLibrary); return freshLibrary; }
         var item = n.Op == "add" ? Evaluate(n, failedReads, () => source.Read(n.Id!, n.FirstSeenAt, now)) : null;
@@ -495,6 +507,22 @@ public sealed class Engine
         if (audienceNow.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false); return null; }
         var fresh = n with { At = source.AudienceEvaluatedAt(n.Op == "add" ? n.Id : null, n.Folders, now), Audience = audienceNow }; Put(fresh); return fresh;
     }
+    internal Notice? ApplyDecision(LibraryLanes.Decision decision, long at, long now)
+    {
+        var n = decision.Notice;
+        if (!State.Notices.TryGetValue(n.EventId, out var current) || current.Stage != "outbox" ||
+            n.EnqueuedSeq != current.EnqueuedSeq || n.OutageId != current.OutageId || Rules.Expired(current, now)) return null;
+        if (n.Op == "rmlibrary") return n with { At = now };
+        if (decision.Gone) { Drop(n.EventId, loss: false); return null; }
+        var audience = Evaluate(n, failedAudiences, () => decision.Failure == null ? decision.Audience : throw decision.Failure);
+        if (audience.Length == 0 && n.Op != "summary")
+        {
+            if (Rules.AudienceExpired(n, now)) Drop(n.EventId, loss: false);
+            return null;
+        }
+        return Prepare(current, now) is { } ready ? ready with { At = at, Audience = audience } : null;
+    }
+
     internal void PruneSetups(IReadOnlySet<string> available)
     {
         var retired = State.Recoveries.Keys.Concat(State.Bindings.Values.Select(b => b.SetupHash)).Concat(State.Notices.Values.Select(n => n.SetupHash))
@@ -534,7 +562,20 @@ public sealed class Engine
         if (!State.RecoveryItems.ContainsKey(item.Key) && State.RecoveryItems.Count < State.IndexCapacity) changes.Add(new() { Kind = "recoveryItem", RecoveryItem = item });
         if (changes.Count != 0) journal.Commit(changes.ToArray());
     }
-    private (string[] Users, long At) RecoveryAudience(Notice summary, long now)
+    internal string[] SummaryEvidence(Notice summary, long now)
+    {
+        // Small outages are checked entirely in the handoff call. For larger
+        // ones collect witnesses incrementally, then verify those in that call.
+        string outage = summary.OutageId!;
+        if (!summaryAudiences.ContainsKey(outage))
+        {
+            var items = State.RecoveryItems.Values.Where(i => i.OutageId == outage).Select(i => i.Id).Take(101).ToArray();
+            if (items.Length <= 100) return items;
+        }
+        return RecoveryAudience(summary, now).Witnesses;
+    }
+
+    private (string[] Users, long At, string[] Witnesses) RecoveryAudience(Notice summary, long now)
     {
         string outage = summary.OutageId!;
         if (!summaryAudiences.TryGetValue(outage, out var cursor))
@@ -547,7 +588,7 @@ public sealed class Engine
         {
             try
             {
-                var audience = this.Evaluate(summary, failedAudiences, () => source.Audience(id, [], now), id);
+                var audience = this.Evaluate(summary, failedAudiences, () => source.RecoveryAccess(id, now), id);
                 long at = source.AudienceEvaluatedAt(id, now);
                 foreach (var user in audience)
                     if (!cursor.Proofs.TryGetValue(user, out var proof) || at > proof.At) cursor.Proofs[user] = (id, at);
@@ -572,7 +613,8 @@ public sealed class Engine
         }
         summaryAudiences.Remove(outage);
         return (cursor.Proofs.Keys.Order(StringComparer.Ordinal).ToArray(),
-            cursor.Proofs.Count == 0 ? now : Math.Min(now, cursor.Proofs.Values.Min(p => p.At)));
+            cursor.Proofs.Count == 0 ? now : Math.Min(now, cursor.Proofs.Values.Min(p => p.At)),
+            cursor.Proofs.Values.Select(p => p.Item).Distinct().ToArray());
     }
     internal void AdvanceRecovery(string setup, long now, bool complete, bool waitForApproval = false)
     {

@@ -2647,8 +2647,10 @@ public sealed partial class ReliabilityTests
         {
             if (Failure == "timeout") throw new LibraryCallException();
             CheckLookup("roster", null);
-            return Failure == "duplicate" ? [UserHash, UserHash] : [UserHash];
+            return Failure == "duplicate" ? [UserHash, UserHash] : UserTable;
         }
+        internal string[] UserTable = [UserHash];
+        internal string[] AllowedHashes = [UserHash];
         internal bool AudienceAllowed = true;
         internal int AudienceCalls;
         public string[] Audience(BaseItem? item, string[] folders, string serverKey)
@@ -2656,7 +2658,7 @@ public sealed partial class ReliabilityTests
             if (item is null && Failure == "folders") throw new IOException();
             CheckLookup("audience", item?.Id.ToString("N"));
             Interlocked.Increment(ref AudienceCalls);
-            return AudienceAllowed ? [UserHash] : [];
+            return AudienceAllowed ? AllowedHashes : [];
         }
         public Library[] Inventory()
         {

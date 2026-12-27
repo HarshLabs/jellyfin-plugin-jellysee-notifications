@@ -13,6 +13,7 @@ internal interface INotificationLibrary
 {
     ItemSnapshot? Read(string id, long queuedAt, long now);
     string[] Audience(string? id, string[] folders, long now);
+    string[] RecoveryAccess(string id, long now) => Audience(id, [], now);
     long AudienceEvaluatedAt(string id, long now) => now;
     long AudienceEvaluatedAt(string? id, string[] folders, long now) => id is null ? now : AudienceEvaluatedAt(id, now);
     long? EvaluationStamp => null;
@@ -149,6 +150,84 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     private readonly ITaskManager? tasks;
     private readonly TimeProvider clock;
     private long readEpoch, censusEpoch, userGeneration;
+    private long libraryGeneration;
+    internal (long Users, long Library) Generation => (adapter?.Generation ?? 0, Interlocked.Read(ref libraryGeneration));
+    internal void LibraryChanged() => Interlocked.Increment(ref libraryGeneration);
+    internal void InvalidateAccess()
+    {
+        audiences.Clear();
+        Live.ForgetOther("audience:", "");
+        Live.ForgetOther("send:", "");
+    }
+    internal void RefreshTable()
+    {
+        users = null;
+        Live.Forget("users");
+        refreshTable = true;
+    }
+
+    private bool refreshTable;
+    internal sealed record Decision(Notice Notice, string[] Audience, bool Gone, Exception? Failure);
+    internal sealed record Submission(string[] Users, Decision[] Decisions, long At, (long Users, long Library) Generation);
+
+    // The live worker owns all Jellyfin objects. A single call samples the
+    // roster and checks up to one wire batch, including reused folder routes.
+    internal Submission Handoff(string setup, Notice[] candidates, Dictionary<string, string[]> evidence, long now)
+    {
+        var generation = Generation;
+        long queued = clock.GetTimestamp();
+        bool refresh = refreshTable;
+        var result = Live.Poll("send:" + setup, () =>
+        {
+            string[] table = adapter?.HandoffUsers(key, refresh) ?? compat.Users(key).ToArray();
+            long sample = adapter?.SampleTime ?? queued;
+            Dictionary<string, string[]> routes = new(StringComparer.Ordinal);
+            List<Decision> decisions = [];
+            foreach (var n in candidates)
+            {
+                if (n.Op == "rmlibrary") { decisions.Add(new(n, [], false, null)); continue; }
+                try
+                {
+                    if (n.Op == "summary")
+                    {
+                        string outage = n.OutageId!;
+                        if (!routes.TryGetValue(outage, out var union))
+                        {
+                            var hashes = new HashSet<string>(StringComparer.Ordinal);
+                            foreach (var id in evidence[outage])
+                                if (compat.Get(id) is { } title && compat.IsTitle(title))
+                                    hashes.UnionWith(adapter?.HandoffAudience(title, [], key) ?? compat.Audience(title, [], key));
+                            union = hashes.Order(StringComparer.Ordinal).ToArray();
+                            routes.Add(outage, union);
+                        }
+                        decisions.Add(new(n, union, false, null));
+                        continue;
+                    }
+                    string route = n.Op == "add" ? "id:" + n.Id : "folders:" + string.Join(':', n.Folders);
+                    if (!routes.TryGetValue(route, out var audience))
+                    {
+                        var item = n.Op == "add" ? compat.Get(n.Id!) : null;
+                        if (n.Op == "add" && (item == null || !compat.IsTitle(item)))
+                        {
+                            decisions.Add(new(n, [], true, null));
+                            continue;
+                        }
+                        audience = adapter?.HandoffAudience(item, n.Folders, key) ?? compat.Audience(item, n.Folders, key).ToArray();
+                        routes.Add(route, audience);
+                    }
+                    decisions.Add(new(n, audience, false, null));
+                }
+                catch (Exception ex) when (ex is not (OutOfMemoryException or TooManyUsersException or LibraryPendingException))
+                { decisions.Add(new(n, [], false, ex)); }
+                if (clock.GetElapsedTime(queued) >= TimeSpan.FromSeconds(1)) break;
+            }
+            return new Submission(table, decisions.ToArray(), now + (long)Math.Floor(clock.GetElapsedTime(queued, sample).TotalSeconds), generation);
+        });
+        if (Generation != result.Generation || Rules.Stale(result.At, now)) throw new LibraryPendingException();
+        refreshTable = false;
+        cachedStamp = null;
+        return result;
+    }
     private readonly JellyfinCompat? adapter;
     internal readonly LibraryLane Census;
     internal readonly LibraryLane Live;
@@ -267,19 +346,29 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         string route = id is not null ? "id:" + id : "folders:" + string.Join(':', folders);
         Live.Forget("audience:" + route + ":" + readEpoch);
     }
+    public string[] RecoveryAccess(string id, long now)
+    {
+        // The cursor retains progress within a submission. Do not carry an
+        // earlier attempt's negative (or positive) result into another one.
+        audiences.Remove("id:" + id);
+        return Audience(id, [], now);
+    }
+    private long? sliceStart;
+    internal void BeginSlice(long start) => sliceStart = start;
     public string[] Audience(string? id, string[] folders, long now)
     {
         string route = id is not null ? "id:" + id : "folders:" + string.Join(':', folders);
         CheckRoster();
-        if (audiences.TryGetValue(route, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromMinutes(20) && !Rules.Stale(cached.EvaluatedAt, now))
+        if (audiences.TryGetValue(route, out var cached) && clock.GetElapsedTime(cached.At) < (cached.Audience.Length == 0 ? TimeSpan.FromSeconds(25) : TimeSpan.FromMinutes(20)) && !Rules.Stale(cached.EvaluatedAt, now))
         { cachedStamp = cached.Finished; return cached.Audience; }
         cachedStamp = null;
         long queued = clock.GetTimestamp();
+        long slice = sliceStart ?? queued;
         var result = Live.Poll("audience:" + route + ":" + readEpoch, () =>
         {
             var item = id is null ? null : compat.Get(id);
             string[] usersNow = id is not null && (item is null || !compat.IsTitle(item)) ? [] :
-                adapter?.Audience(item, folders, key, queued) ?? compat.Audience(item, folders, key).ToArray();
+                adapter?.Audience(item, folders, key, slice) ?? compat.Audience(item, folders, key).ToArray();
             long at = adapter != null && usersNow.Length > 0 ? adapter.SampleTime : clock.GetTimestamp();
             return (Users: usersNow, At: now + (long)Math.Floor(clock.GetElapsedTime(queued, at).TotalSeconds));
         });

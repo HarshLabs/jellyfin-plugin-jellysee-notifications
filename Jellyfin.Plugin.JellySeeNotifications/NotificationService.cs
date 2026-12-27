@@ -153,12 +153,21 @@ public sealed class NotificationService : BackgroundService
             }
         }
     }
+    // Only callbacks affecting an in-flight handoff can invalidate that batch.
+    // Other titles keep their own update queue even during a long refresh.
+    private readonly Dictionary<string, HashSet<string>> checking = new(StringComparer.Ordinal);
+    private void ItemChanged(string id)
+    {
+        lock (coverageGate)
+            if (checking.Values.Any(ids => ids.Contains(id))) lanes.LibraryChanged();
+    }
     private readonly Queue<string> updates = new();
     private readonly HashSet<string> queuedUpdates = new(StringComparer.Ordinal);
     private void FolderChanged(BaseItem item)
     {
         lock (coverageGate)
         {
+            lanes.LibraryChanged();
             inventoryChanged = true;
             if (dirtyLibraries.Count < 2000) dirtyLibraries.Add(item.Id.ToString("N"));
         }
@@ -172,7 +181,7 @@ public sealed class NotificationService : BackgroundService
     private void Removed(object? sender, ItemChangeEventArgs e)
     {
         if (!Volatile.Read(ref enabled)) return;
-        if (compat.TitleType(e.Item) is { } type) Enqueue("rm", e.Item, type);
+        if (compat.TitleType(e.Item) is { } type) { ItemChanged(e.Item.Id.ToString("N")); Enqueue("rm", e.Item, type); }
         if (e.Item is CollectionFolder) FolderChanged(e.Item);
 #if NET9_0
         // 10.11 deletes descendants without raising ItemRemoved for them.
@@ -184,9 +193,10 @@ public sealed class NotificationService : BackgroundService
     private void Updated(object? sender, ItemChangeEventArgs e)
     {
         if (!Volatile.Read(ref enabled)) return;
-        if (compat.IsTitle(e.Item))
+        if (compat.TitleType(e.Item) != null)
         {
             string id = e.Item.Id.ToString("N");
+            ItemChanged(id);
             lock (coverageGate)
                 if (queuedUpdates.Count < State.IndexCapacity && queuedUpdates.Add(id)) updates.Enqueue(id);
         }
@@ -404,6 +414,7 @@ public sealed class NotificationService : BackgroundService
     {
         PersistClockCorrection(journal);
         lanes.NewSession();
+        lock (coverageGate) checking.Clear();
         var engine = new Engine(journal, lanes, Identity.ServerKey(host.SystemId), timeProvider, ct);
         SetError(journal.RecoveredCorruption ? "stateRecovered" : "none");
         Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
@@ -462,12 +473,14 @@ public sealed class NotificationService : BackgroundService
         int emptyPolls = 0;
         long inventoryThrough = 0;
         long? inventoryStartedThrough = null;
+        var accessGeneration = lanes.Generation;
         bool readyRequested = false, inventoryComplete = false;
         HashSet<string> readingUpdates = new(StringComparer.Ordinal);
         bool Due(long? at, double seconds) => at is null || timeProvider.GetElapsedTime(at.Value).TotalSeconds >= seconds;
         await IterationLoop.Run(async () =>
         {
             long slice = Mono;
+            lanes.BeginSlice(slice);
             engine.BudgetAvailable = () => timeProvider.GetElapsedTime(slice) < TimeSpan.FromSeconds(2);
             long now = Now; var config = configuration();
             var credentials = Credentials.Available(config, WallNow);
@@ -518,7 +531,9 @@ public sealed class NotificationService : BackgroundService
                 configStamp = stamp; Volatile.Write(ref setupHash, Identity.Hash(config.Secret));
                 engine.CurrentSetup = setupHash;
                 Volatile.Write(ref enabled, configured); inventoryAt = null; reconcileAt = null;
-                schedules.Clear(); inventoryComplete = false; Uncover("none");
+                schedules.Clear(); lanes.InvalidateAccess();
+                lock (coverageGate) checking.Clear();
+                inventoryComplete = false; Uncover("none");
             }
             long acknowledgedDrops = Interlocked.Read(ref reportedDroppedTotal);
             if (acknowledgedDrops > journal.State.Health.ReportedDropped && acknowledgedDrops <= journal.State.Health.Dropped) journal.Commit(new Change { Kind = "health", Health = journal.State.Health with { ReportedDropped = acknowledgedDrops } });
@@ -699,7 +714,7 @@ public sealed class NotificationService : BackgroundService
                             inventoryComplete = true;
                             if (error == "inventoryIncomplete") SetError("none");
                             if (ReconcileInventory(journal, engine, poll, now, setupHash))
-                                reconcileAt = null;
+                            { lanes.LibraryChanged(); reconcileAt = null; }
                         }
                         else { inventoryComplete = false; Uncover("inventoryIncomplete"); }
                         inventoryAt = Mono;
@@ -809,6 +824,19 @@ public sealed class NotificationService : BackgroundService
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (engine.LookupFailed(ex))
                     { Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id); scan = null; }
+                }
+                if (accessGeneration != lanes.Generation)
+                {
+                    accessGeneration = lanes.Generation;
+                    lanes.InvalidateAccess();
+                    engine.InvalidateAudienceCursors();
+                    lock (coverageGate) checking.Clear();
+                    foreach (var priorSchedule in schedules.Values)
+                    {
+                        priorSchedule.Request = null;
+                        priorSchedule.Deferred.Clear();
+                    }
+                    readyRequested = true;
                 }
                 if ((Due(readyAt, 30) || readyRequested) && engine.BudgetAvailable())
                 {
@@ -954,7 +982,13 @@ public sealed class NotificationService : BackgroundService
                 // Later signals/readiness cannot slide the deadline; backoff and the shared
                 // request limiter still control handoff. The loop awaits every POST serially.
                 var readySetups = groups.Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
-                foreach (string hash in batchStarted.Keys.Where(hash => !readySetups.Contains(hash)).ToArray()) batchStarted.Remove(hash);
+                foreach (string hash in batchStarted.Keys.Where(hash => !readySetups.Contains(hash)).ToArray())
+                {
+                    batchStarted.Remove(hash);
+                    if (schedules.TryGetValue(hash, out var inactive)) inactive.Request = null;
+                    lanes.Live.Forget("send:" + hash);
+                    lock (coverageGate) checking.Remove(hash);
+                }
                 foreach (var readyGroup in groups) batchStarted.TryAdd(readyGroup.Key, Mono);
                 var group = groups.Where(g => schedules[g.Key].Due(timeProvider) && Due(batchStarted[g.Key], 1))
                     .OrderBy(g => schedules[g.Key].LastAttempt).FirstOrDefault();
@@ -966,29 +1000,15 @@ public sealed class NotificationService : BackgroundService
                     while (eventSentAt.TryPeek(out long sentEvent) && timeProvider.GetElapsedTime(sentEvent) >= TimeSpan.FromMinutes(1)) eventSentAt.Dequeue();
                     // Preserve the binding lane's existing ten-call allowance so frequent
                     // event batches cannot strand approvals past their 15-second deadline.
-                    if (sentAt.Count < 20 && eventSentAt.Count < 10 && Roster() is { } users)
+                    if (sentAt.Count < 20 && eventSentAt.Count < 10)
                     {
                         try
                         {
-                            List<Notice> fresh = [];
-                            foreach (var n in pending.Take(50))
+                            schedule.LastAttempt = Mono;
+                            if (PrepareBatch(engine, schedule, pending, group.Key, now) is { } batch &&
+                                accessGeneration == lanes.Generation)
                             {
-                                if (!engine.BudgetAvailable()) break;
-                                try { if (engine.Freshen(n, now) is { } evaluated) fresh.Add(evaluated); }
-                                catch (LibraryPendingException) { }
-                                catch (LibraryCallException) { Uncover("requiredCallTimeout"); }
-                                catch (Exception ex) when (ex is not TooManyUsersException && engine.LookupFailed(ex)) { SetError("itemEvaluationFailed"); }
-                            }
-                            long handoffAt = Now;
-                            for (int i = fresh.Count - 1; i >= 0; i--)
-                            {
-                                if (fresh[i].Op == "summary" || fresh[i].Quiet || Rules.Audible(fresh[i], handoffAt)) continue;
-                                try { if (engine.Freshen(fresh[i], handoffAt) is { } final) fresh[i] = final; else fresh.RemoveAt(i); }
-                                catch (LibraryPendingException) { fresh.RemoveAt(i); }
-                                catch (LibraryCallException) { Uncover("requiredCallTimeout"); fresh.RemoveAt(i); }
-                            }
-                            if (Wire.Split(host.SystemId, users, fresh).FirstOrDefault() is { } batch)
-                            {
+                                rosterFailure = null;
                                 sentAt.Enqueue(Mono); schedule.LastAttempt = Mono;
                                 eventSentAt.Enqueue(Mono);
                                 batchStarted.Remove(group.Key);
@@ -1006,8 +1026,15 @@ public sealed class NotificationService : BackgroundService
                             }
                         }
                         catch (LibraryPendingException) { }
-                        catch (TooManyUsersException) { SetError("tooManyUsers"); }
+                        catch (LibraryCallException) { schedule.Request = null; Uncover("requiredCallTimeout"); }
+                        catch (TooManyUsersException) { schedule.Request = null; SetError("tooManyUsers"); }
                         catch (InvalidDataException) { SetError("invalidConfiguration"); schedule.Delay(timeProvider, TimeSpan.FromMinutes(15)); }
+                        catch (Exception ex) when (engine.LookupFailed(ex))
+                        { schedule.Request = null; rosterFailure ??= Mono; }
+                        finally
+                        {
+                            if (schedule.Request == null) lock (coverageGate) checking.Remove(group.Key);
+                        }
                     }
                 }
             }
@@ -1078,10 +1105,79 @@ public sealed class NotificationService : BackgroundService
         }
     }
 
+    private Batch? PrepareBatch(Engine engine, SendSchedule schedule, Notice[] pending, string setup, long now)
+    {
+        if (schedule.Request == null)
+        {
+            foreach (var (id, stamp) in schedule.Deferred)
+                if (!engine.State.Notices.ContainsKey(id) || timeProvider.GetElapsedTime(stamp) >= TimeSpan.FromSeconds(30))
+                    schedule.Deferred.Remove(id);
+            List<Notice> candidatesToCheck = [];
+            Dictionary<string, string[]> evidence = new(StringComparer.Ordinal);
+            HashSet<string> deferred = [];
+            int start = schedule.Next % pending.Length;
+            for (int i = 0; i < Math.Min(pending.Length, Wire.MaxEvents) && engine.BudgetAvailable(); i++)
+            {
+                int pos = (start + i) % pending.Length;
+                schedule.Next = pos + 1;
+                if (schedule.Deferred.ContainsKey(pending[pos].EventId)) continue;
+                if (engine.Prepare(pending[pos], now) is not { } n) continue;
+                if (n.Op == "summary" && !evidence.ContainsKey(n.OutageId!))
+                {
+                    if (!deferred.Add(n.OutageId!)) continue;
+                    try { evidence[n.OutageId!] = engine.SummaryEvidence(n, now); }
+                    catch (LibraryPendingException) { continue; }
+                    catch (Exception ex) when (ex is not TooManyUsersException && engine.LookupFailed(ex))
+                    { schedule.Deferred[n.EventId] = Mono; SetError("itemEvaluationFailed"); continue; }
+                }
+                candidatesToCheck.Add(n);
+            }
+            if (candidatesToCheck.Count > 0)
+            {
+                schedule.Request = new(candidatesToCheck.ToArray(), evidence);
+                var ids = candidatesToCheck.Where(n => n.Op == "add").Select(n => n.Id!)
+                    .Concat(evidence.Values.SelectMany(ids => ids)).ToHashSet(StringComparer.Ordinal);
+                lock (coverageGate) checking[setup] = ids;
+            }
+        }
+        if (schedule.Request is not { } work) return null;
+        var checkedBatch = lanes.Handoff(setup, work.Notices, work.Evidence, now);
+        schedule.Request = null;
+        if (checkedBatch.Decisions.Length < work.Notices.Length)
+            schedule.Next = Math.Max(0, Array.FindIndex(pending, n => n.EventId == work.Notices[checkedBatch.Decisions.Length].EventId));
+        var users = checkedBatch.Users;
+        var positions = users.ToHashSet(StringComparer.Ordinal);
+        List<Notice> fresh = [];
+        foreach (var decision in checkedBatch.Decisions)
+        {
+            try
+            {
+                if (engine.ApplyDecision(decision, checkedBatch.At, Now) is not { } evaluated)
+                {
+                    if (engine.State.Notices.ContainsKey(decision.Notice.EventId)) schedule.Deferred[decision.Notice.EventId] = Mono;
+                    continue;
+                }
+                if (!evaluated.Audience.All(positions.Contains)) { lanes.RefreshTable(); continue; }
+                fresh.Add(evaluated);
+            }
+            catch (Exception ex) when (ex is not TooManyUsersException && engine.LookupFailed(ex))
+            { schedule.Deferred[decision.Notice.EventId] = Mono; SetError("itemEvaluationFailed"); }
+        }
+        // Decisions earlier in the batch may have crossed the audible deadline
+        // while other entries retired. Recheck against the actual handoff clock.
+        long handoff = Now;
+        fresh.RemoveAll(n => !n.Quiet && n.Op != "summary" && !Rules.Audible(n, handoff));
+        return Wire.Split(host.SystemId, users, fresh).FirstOrDefault();
+    }
+
+    private sealed record HandoffWork(Notice[] Notices, Dictionary<string, string[]> Evidence);
     private sealed class SendSchedule
     {
         private long? at;
         private TimeSpan wait;
+        public readonly Dictionary<string, long> Deferred = new(StringComparer.Ordinal);
+        public int Next;
+        public HandoffWork? Request;
         public long LastAttempt { get; set; }
         public int Attempts { get; set; }
         public bool Due(TimeProvider clock) => at is null || clock.GetElapsedTime(at.Value) >= wait;

@@ -174,6 +174,56 @@ public sealed class CompatTests
         folder.Visible = true; item.Visible = false; Assert.Empty(compat.Audience(item, [], "key"));
         Assert.Equal(3, item.Checks); // includes the last three evaluations, disabled user never reaches the predicate
     }
+    [Fact] public async Task HandoffSharesOneUserSampleAndRejectsAnInterveningPolicyEvent()
+    {
+        var clock = new ReliabilityTests.Clock();
+        Delegate? updated = null;
+        int queries = 0;
+        var user = new User("fixture", "auth", "reset") { Id = Guid.NewGuid() };
+        var manager = Stub.Create<IUserManager>((method, args) =>
+        {
+            if (method.Name == "add_OnUserUpdated") { updated = (Delegate)args![0]!; return null; }
+            if (method.Name == "remove_OnUserUpdated") return null;
+            queries++;
+            return new[] { user };
+        });
+        bool interrupt = false;
+        var library = Stub.Create<ILibraryManager>((method, args) =>
+        {
+            if (method.Name == "GetCollectionFolders") return new List<Folder> { new VisibleFolder { Visible = true } };
+            if (interrupt)
+            {
+                interrupt = false;
+                user = new User("fixture", "auth", "reset") { Id = user.Id };
+                user.SetPermission(PermissionKind.IsDisabled, true);
+                updated!.DynamicInvoke(manager, null);
+            }
+            return new Movie { Id = (Guid)args![0]!, Visible = true };
+        });
+        using var lanes = new LibraryLanes(new JellyfinCompat(library, manager, null!), "key", clock);
+        var notices = Enumerable.Range(1, 50).Select(i => Event(i)).ToArray();
+        async Task<LibraryLanes.Submission> Send()
+        {
+            for (int attempt = 0; ; attempt++)
+                try { return lanes.Handoff("setup", notices, [], 1000); }
+                catch (LibraryPendingException) when (attempt < 100) { await Task.Delay(5); }
+        }
+        var first = await Send();
+        Assert.Equal(50, first.Decisions.Length);
+        Assert.All(first.Decisions, d => Assert.Equal(first.Users, d.Audience));
+        Assert.Equal(1, queries);
+        user = new User("fixture", "auth", "reset") { Id = user.Id };
+        user.SetPermission(PermissionKind.IsDisabled, true);
+        Assert.All((await Send()).Decisions, d => Assert.Empty(d.Audience));
+        Assert.Equal(2, queries);
+        user.SetPermission(PermissionKind.IsDisabled, false);
+        interrupt = true;
+        var final = await Send();
+        Assert.Equal(lanes.Generation, final.Generation);
+        Assert.All(final.Decisions, d => Assert.Empty(d.Audience));
+        Assert.Equal(4, queries);
+    }
+
     [Fact] public void MoreThanTwoThousandUsersStopsBeforeAudienceEnumeration()
     {
         var user = new User("local", "auth", "reset");

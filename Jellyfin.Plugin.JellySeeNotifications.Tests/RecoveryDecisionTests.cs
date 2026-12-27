@@ -32,6 +32,43 @@ public sealed partial class ReliabilityTests
         finally { await h.Service.StopAsync(default); }
     }
 
+    [Fact] public async Task LargeSummaryRetryChecksAllEvidenceOnceForBothProfiles()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        Seed(temp.Path, now, binding: true);
+        string setup = Identity.Hash("fixture");
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], AudienceAllowed = false, CensusIds = [Guid.Parse(Id(1))] };
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        {
+            j.Commit(new Change { Kind = "binding", Binding = new(Id(998), "second", UserHash, setup) },
+                new() { Kind = "recovery", Recovery = new(Id(5), setup, now, true, Complete: true) });
+            j.Commit(Enumerable.Range(1, 101).Select(i => new Change { Kind = "recoveryItem", RecoveryItem = new(Id(i), Id(5), setup) }).ToArray());
+        }
+        for (int i = 1; i <= 101; i++) fake.Add(i);
+        int calls = 0;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            send: (r, _) =>
+            {
+                if (r.RequestUri!.Segments[^1] == "events" && calls++ == 0)
+                {
+                    fake.AudienceAllowed = true;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                }
+                return Task.FromResult(ApprovalResponse(r));
+            });
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => SentEvents(h).Count() >= 4);
+            var sent = SentEvents(h).ToArray();
+            Assert.All(sent.Take(2), n => Assert.Equal(0, n.GetProperty("a").GetBytesFromBase64()[0]));
+            Assert.All(sent.Skip(2), n => Assert.Equal(1, n.GetProperty("a").GetBytesFromBase64()[0]));
+            Assert.InRange(fake.AudienceCalls, 202, 205);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
     private static Notice RecoveryAdd(int id, long at) => Event(100 + id) with
         { Id = Id(id), Origin = "recovery", SetupHash = Setup, QueuedAt = at, At = at };
 
@@ -91,7 +128,8 @@ public sealed partial class ReliabilityTests
         foreach (int id in new[] { 1, 2 }) { var work = RecoveryAdd(id, 1000); e.Put(work); e.Freshen(work, 1001); }
         e.AdvanceRecovery(Setup, 1002, true);
         var summary = Assert.Single(j.State.Notices.Values);
-        await Poll(() => lanes.Audience(Id(1), [], 1003));
+        Assert.Throws<LibraryPendingException>(() => lanes.RecoveryAccess(Id(1), 1003));
+        await Until(() => fake.AudienceCalls == 1);
         int left = 1; e.BudgetAvailable = () => left-- > 0;
         Assert.Throws<LibraryPendingException>(() => e.Freshen(summary, 1003));
         clock.Advance(TimeSpan.FromSeconds(1201)); fake.Items.TryRemove(Id(2), out _);
