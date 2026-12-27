@@ -49,13 +49,14 @@ thirty minutes. Disabled users are excluded. Addition audiences require both
 `IsVisibleStandalone(user)` and a visible `CollectionFolder` returned by Jellyfin;
 there is no additional interpretation of library allowlists or blocklists.
 Removal audiences use current access to the indexed logical libraries.
-For a new title or administrator check, the worker uses a user list read at
-or after the time the check was queued. Checks already waiting can share one
-query. This picks up policy changes even on Jellyfin 10.11 and 12.0, which
-do not signal them. A user update event invalidates the cached list and
-in-memory audience results. The table of user ID hashes can be reused for
-twenty seconds. Previously evaluated audiences, including those saved for
-delivery, can remain valid for up to twenty minutes.
+Readiness checks share a user list within a processing slice. Before sending,
+the worker checks Jellyfin visibility again for the batch. Jellyfin 10.11 and
+12.0 require a fresh roster for each batch because some policy changes are
+silent. On 12.1 and later the worker can reuse a roster for up to twenty
+seconds. User update events invalidate it. Library changes and changes to an
+item being checked invalidate the corresponding delivery decisions.
+A verified empty audience is retried within a minute while the notice is
+eligible. Failed checks wait for another turn so other titles can proceed.
 
 One processing loop owns notification state. Callbacks enqueue bounded signals
 with immutable receipt time and coverage. Census and live metadata calls run on
@@ -138,23 +139,29 @@ reconcile discoveries are live only with covered membership and a previous compl
 pass no more than thirty minutes old. `FirstSeenAt` never changes during retries.
 Recovery and expired additions produce one generic, currently entitled summary per
 outage and bound profile, with no counts or titles. Empty/removals-only recovery is
-silent. Summary entitlement is checked again on every submission/retry.
+silent. Summary entitlement is checked again on every submission and retry.
+A failed lookup defers the summary. A verified empty result can replace an
+earlier positive result after a lost acknowledgement.
 
 Title removals advance lifecycles, with twenty-four-hour tombstones and retained
-lifecycle counters. Equal nonempty type/provider fingerprints become quiet only
-when an actual removal is observed within the symmetric ten-minute move window.
-Matching additions are held until a running scan ends (at most thirty minutes),
-or for the move window when no scan is running. Unremoved copies/editions alert
+lifecycle counters. One removal can match one addition with a different ID,
+the same setup and type, and an equal nonempty provider fingerprint within
+ten minutes in either order. Both become quiet. Removals wait ten minutes
+and can wait up to thirty minutes during a library scan. Matching additions
+wait for the scan to end (up to thirty minutes), or for the ten-minute move
+window when no scan is running. Unremoved copies/editions alert
 normally, subject to the thirty-minute audible deadline. ItemUpdated re-evaluates
-pending readiness immediately; the thirty-second tick remains the backstop.
-Bulk removal windows retain their per-library audiences.
+pending readiness immediately. A thirty-second check remains the backstop.
+More than 200 matching removals within ten minutes stay together as a bulk
+notice per library until the last hold ends. A unique library rename
+also updates pending removal routes.
 
 The first eligible event for a setup starts a one-second batching window.
 Later events do not extend it. Each batch holds at most fifty events and
 48 KiB of UTF-8 JSON. User hashes map to the request's users table through
-an LSB-first bitmap. Audiences older than twenty minutes or more than two
-minutes in the future are re-evaluated before sending. Only acknowledged
-IDs from the request retire outbox entries. The response limit is 32 KiB
+an LSB-first bitmap. A missing user hash triggers a table refresh before
+that event can leave. Only acknowledged IDs from the request retire outbox
+entries. The response limit is 32 KiB
 for binding reports and 16 KiB for events and heartbeats.
 
 Event and binding requests share a limit of twenty per rolling minute.
@@ -162,10 +169,16 @@ Events can use at most ten. While events are waiting, binding reports can
 also use at most ten. These limits and retry delays can postpone delivery.
 Network errors, 429 and 5xx responses trigger backoff. Other HTTP failures
 delay retries by fifteen minutes. Longer Retry-After delays take precedence.
-Work expires twenty-four hours after queuing.
+Ordinary work expires twenty-four hours after queuing. A recovery that has
+yet to issue a summary retains evidence for up to twenty-four hours from
+the recovery start. An outstanding summary for a bound profile gets one
+additional twenty-four-hour delivery window with its original event ID.
+Acknowledged profiles stay retired. Setup retirement limits still apply.
 
 Independent v3 heartbeats run every ten minutes with a twenty-minute lease.
-They report progress, boot ID, assembly version, administrator hashes and
+A failed heartbeat retries after five minutes, subject to the rolling limit
+and any longer Retry-After delay.
+Heartbeats report progress, boot ID, assembly version, administrator hashes and
 last-known counters. Heartbeat attempts are limited to twelve per rolling
 hour across worker sessions. The first heartbeat waits up to thirty seconds
 for storage. If administrator lookup fails, heartbeats carry the last verified
@@ -176,6 +189,8 @@ succeeds or the setup changes. Other relay failures require both two consecutive
 failed exchanges and fifteen minutes since the last success (or the first
 failure if none has succeeded).
 A successful exchange on any route resets the streak for the current setup.
+Queue ages and evaluation failures affect health only for the current setup.
+Diagnostics retain the combined queue depth.
 
 Ten minutes of failed roster lookups set `requiredCallStuck` and fail local
 health. Item reads and audience checks have separate ten-minute timers.
