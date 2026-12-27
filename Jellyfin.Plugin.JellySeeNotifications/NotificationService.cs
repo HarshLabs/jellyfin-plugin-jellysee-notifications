@@ -109,15 +109,30 @@ public sealed class NotificationService : BackgroundService
     private readonly HashSet<string> dirtyLibraries = new(StringComparer.Ordinal);
     private bool inventoryChanged;
     private readonly HashSet<LibraryRoot> importing = [];
-    private readonly Dictionary<string, long> importChanges = new(StringComparer.Ordinal);
+    private sealed class Baseline
+    {
+        public long Version;
+        public bool SawStart;
+        public bool Refreshed;
+        public bool WaitingForFirst;
+    }
+    private readonly Dictionary<string, Baseline> baselines = new(StringComparer.Ordinal);
+    private void RefreshStarted(object? sender, Jellyfin.Data.Events.GenericEventArgs<IScheduledTaskWorker> args)
+    {
+        if (args.Argument.ScheduledTask.Key != "RefreshLibrary") return;
+        lock (coverageGate)
+            foreach (var baseline in baselines.Values) baseline.SawStart = true;
+    }
     private void RefreshEnded(object? sender, TaskCompletionEventArgs args)
     {
         if (args.Task.ScheduledTask.Key != "RefreshLibrary") return;
         lock (coverageGate)
         {
-            foreach (string id in importChanges.Keys)
+            foreach (var (id, baseline) in baselines)
             {
-                importChanges[id]++;
+                if (baseline.SawStart && args.Result.Status == TaskCompletionStatus.Completed) baseline.Refreshed = true;
+                baseline.SawStart = false;
+                baseline.Version++;
                 dirtyLibraries.Add(id);
             }
         }
@@ -202,7 +217,7 @@ public sealed class NotificationService : BackgroundService
     private bool DuringImport(LibraryRoot[] roots)
     {
         if (roots.Length == 0 || !roots.All(importing.Contains)) return false;
-        foreach (var root in roots) importChanges[root.Id]++;
+        foreach (var root in roots) baselines[root.Id].Version++;
         return true;
     }
     private void CompleteSignal(Signal signal)
@@ -280,7 +295,7 @@ public sealed class NotificationService : BackgroundService
                 finally
                 {
                     Volatile.Write(ref enabled, false); UncoverLibraries();
-                    if (tasks != null) tasks.TaskCompleted -= RefreshEnded;
+                    if (tasks != null) { tasks.TaskExecuting -= RefreshStarted; tasks.TaskCompleted -= RefreshEnded; }
                     library.ItemAdded -= Added; library.ItemRemoved -= Removed; library.ItemUpdated -= Updated;
                 }
                 // No second writer, even if construction failed before returning a Journal.
@@ -367,8 +382,8 @@ public sealed class NotificationService : BackgroundService
         SetError(journal.RecoveredCorruption ? "stateRecovered" : "none");
         Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
         storageOpened.TrySetResult();
-        lock (coverageGate) { libraryRoots = []; importing.Clear(); importChanges.Clear(); }
-        if (tasks != null) tasks.TaskCompleted += RefreshEnded;
+        lock (coverageGate) { libraryRoots = []; importing.Clear(); baselines.Clear(); }
+        if (tasks != null) { tasks.TaskExecuting += RefreshStarted; tasks.TaskCompleted += RefreshEnded; }
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
         var retryAtInventory = new HashSet<string>(StringComparer.Ordinal);
@@ -616,13 +631,13 @@ public sealed class NotificationService : BackgroundService
                                     if (next != null && old.DirectoryKey == next.DirectoryKey && old.Locations.SequenceEqual(next.Locations)) continue;
                                     UncoverLibraries(old.Id);
                                     baselineProgress.Remove(old.Id);
-                                    importChanges.Remove(old.Id);
+                                    baselines.Remove(old.Id);
                                     importing.RemoveWhere(r => r.Id == old.Id);
                                     if (scan?.Library.Id == old.Id) scan = null;
                                 }
                                 foreach (var next in poll.Current.Where(l => !l.BaselineComplete))
                                 {
-                                    if (!importChanges.TryAdd(next.Id, 0)) continue;
+                                    if (!baselines.TryAdd(next.Id, new())) continue;
                                     var prior = journal.State.Libraries.GetValueOrDefault(next.DirectoryKey);
                                     foreach (var root in libraryRoots.Where(r => r.Id == next.Id))
                                         if (prior is not { BaselineComplete: true } || !prior.Locations.Contains(Identity.Hash(root.Path)))
@@ -651,7 +666,7 @@ public sealed class NotificationService : BackgroundService
                 if (!inventoryPending && scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values.Where(l => !retryAtInventory.Contains(l.Id))) is { } folder)
                 {
                     long changes;
-                    lock (coverageGate) changes = importChanges.GetValueOrDefault(folder.Id);
+                    lock (coverageGate) changes = baselines.GetValueOrDefault(folder.Id)?.Version ?? 0;
                     scan = new(folder, journal.State.Seq, journal.State, Volatile.Read(ref covered).Contains(folder.Id),
                         Interlocked.Read(ref coverageEpoch), changes);
                     libraryAt = Mono;
@@ -705,13 +720,22 @@ public sealed class NotificationService : BackgroundService
                                 bool running = lanes.ScanRunning;
                                 lock (coverageGate)
                                 {
-                                    if (running || scan.ImportVersion != importChanges.GetValueOrDefault(scan.Library.Id))
+                                    var baseline = baselines[scan.Library.Id];
+                                    if (running || scan.ImportVersion != baseline.Version)
                                     {
                                         if (!running) reconciliation.Request(scan.Library.Id);
                                         scan = null;
                                         throw new LibraryPendingException();
                                     }
-                                    importChanges.Remove(scan.Library.Id);
+                                    // Nonrecursive root validation refreshes folder metadata too.
+                                    // Only a later full refresh proves an empty first membership.
+                                    if (scan.Empty && !baseline.Refreshed)
+                                    {
+                                        baseline.WaitingForFirst = true;
+                                        scan = null;
+                                        throw new LibraryPendingException();
+                                    }
+                                    baselines.Remove(scan.Library.Id);
                                     importing.RemoveWhere(r => r.Id == scan.Library.Id);
                                 }
                             }
@@ -751,7 +775,8 @@ public sealed class NotificationService : BackgroundService
                     catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException))
                     { daily.SkipFailedRead(); diagnostics.Record("reconcileFailed"); }
                 }
-                if (allCovered)
+                if (allCovered || inventoryComplete && journal.State.Libraries.Values.All(l =>
+                    coverage.Contains(l.Id) || baselines.GetValueOrDefault(l.Id)?.WaitingForFirst == true))
                 {
                     uncoveredStamp = null;
                     baselineProgress.Clear();
@@ -1040,10 +1065,12 @@ public sealed class NotificationService : BackgroundService
         public Library Library { get; } = library;
         public string[]? Candidates { get; private set; }
         public int MissingStart { get; private set; }
+        public bool Empty { get; private set; }
         public ItemSnapshot?[]? Batch { get; set; }
         public int BatchPosition { get; set; }
         public void Compare(IReadOnlyList<Guid> ids, State current)
         {
+            Empty = ids.Count == 0;
             var present = ids.Select(id => id.ToString("N")).ToHashSet(StringComparer.Ordinal);
             var candidates = present.Where(id => !Library.BaselineComplete || !Known.Contains(id)).ToList();
             MissingStart = candidates.Count;

@@ -1,6 +1,7 @@
 using Jellyfin.Plugin.JellySeeNotifications.Core;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Tasks;
 using Xunit;
 using static Jellyfin.Plugin.JellySeeNotifications.Tests.ProtocolTests;
 
@@ -450,7 +451,7 @@ public sealed partial class ReliabilityTests
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         bool broken = true;
-        var fake = new CompatFake { Libraries = [FixtureLibrary(0), new(Identity.Hash("other"), Id(9), [], true, false)],
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0), new(Identity.Hash("other"), Id(9), [], true, true)],
             Membership = id => id == Id(9) && broken ? throw new IOException() : [] };
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
         await h.Service.StartAsync(default);
@@ -471,6 +472,47 @@ public sealed partial class ReliabilityTests
             clock.Advance(TimeSpan.FromSeconds(121));
             await Pump(clock, () => h.Service.CoveredLibraries.Count == 2);
             Assert.Equal(new[] { Id(8), Id(9), Id(9), Id(9) }, fake.Queries.ToArray());
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
+    [Theory] [InlineData(true)] [InlineData(false)]
+    public async Task StartupRefreshCannotSealANewEmptyLibrary(bool import)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        bool running = true; Action? start = null, complete = null;
+        var status = TaskCompletionStatus.Completed;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            tasks: RefreshTasks(() => running, callback => complete = callback, callback => start = callback, () => status));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => fake.Queries.Count == 1);
+            await Tick(clock);
+            running = false; complete!();
+            await Tick(clock);
+            Assert.Empty(h.Service.CoveredLibraries);
+            Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
+            clock.Advance(TimeSpan.FromMinutes(40));
+            await Tick(clock);
+            Assert.Equal("healthy", h.Service.Health().Health);
+            running = true; start!();
+            status = TaskCompletionStatus.Cancelled;
+            running = false; complete();
+            await Tick(clock);
+            Assert.Empty(h.Service.CoveredLibraries);
+            running = true; start();
+            if (import) { fake.Add(1); h.EmitAdd(1); }
+            await Tick(clock);
+            status = TaskCompletionStatus.Completed;
+            running = false; complete();
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            Assert.Equal(import ? 1 : 0, h.Service.Snapshot.IndexCount);
+            Assert.Empty(SentEvents(h));
+            fake.Add(2); h.EmitAdd(2);
+            await Pump(clock, () => SentEvents(h).Any());
+            Assert.Equal(Id(2), Assert.Single(SentEvents(h)).GetProperty("id").GetString());
         }
         finally { await h.Service.StopAsync(default); }
     }
