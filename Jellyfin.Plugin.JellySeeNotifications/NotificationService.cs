@@ -631,7 +631,7 @@ public sealed class NotificationService : BackgroundService
                     }
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException))
-                    { audit.SkipFailedRead(); SetError("reconcileFailed"); }
+                    { audit!.SkipFailedRead(); SetError("reconcileFailed"); }
                 }
                 if (allCovered)
                 {
