@@ -15,21 +15,22 @@
 
 ## 1.1.2.0
 
-- Send alerts again on Jellyfin 10.11.9 and later. Jellyfin renamed the call
-  that lists users, so 1.1.1 loaded there, sent nothing and still reported
-  healthy.
+- Send alerts again on Jellyfin 10.11.9 and later 10.11 releases.
+  On those versions, 1.1.1 reported healthy even when it sent nothing.
 - Load on Jellyfin 10.11.0 to 10.11.7, where 1.1.1 was marked NotSupported.
 - Local health now flags persistent user or access lookup failures, two
-  consecutive setup password rejections, lost relay contact, an invalid
-  relay address and additions still awaiting evaluation after twenty minutes.
+  consecutive setup password rejections, lost relay contact and an invalid
+  relay address.
+- If the plugin cannot evaluate one new title's alert, local health flags it
+  after twenty minutes. That alone does not trigger an administrator warning.
 - Warn administrators when lookups keep failing, Jellyfin hangs or relay
-  contact is lost. The last verified administrator list is kept for up to an
-  hour, so the warning still has recipients.
-- Do not count a single title whose alert cannot be evaluated, one missed
-  contact or a first indexing pass that keeps making progress as an outage.
+  contact is lost. After a successful lookup, the plugin can use the
+  verified administrator list for up to one hour.
+- One missed contact or a first indexing pass that keeps making progress
+  no longer counts as an outage.
 - Keep sending during large imports. Titles waiting together share one user
   lookup, and finished item reads no longer block it.
-- Jellyfin 10.11 uses 1.1.2.0; Jellyfin 12 uses 1.1.2.1.
+- Jellyfin 10.11 uses 1.1.2.0 and Jellyfin 12 uses 1.1.2.1.
 
 ## 1.1.1.0
 

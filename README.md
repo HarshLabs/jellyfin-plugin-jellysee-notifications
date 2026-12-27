@@ -183,6 +183,9 @@ last-known counters. Heartbeat attempts are limited to twelve per rolling
 hour across worker sessions. The first heartbeat waits up to thirty seconds
 for storage. If administrator lookup fails, heartbeats carry the last verified
 list for up to one hour from verification to cover the relay's warning delay.
+Jellyfin user updates remove demoted or disabled administrators immediately,
+but on 10.11.x and 12.0 policy changes raise no event and take effect in
+the list at the next successful lookup.
 
 Two consecutive credential rejections fail local health until an exchange
 succeeds or the setup changes. Other relay failures require both two consecutive

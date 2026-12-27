@@ -95,7 +95,11 @@ public sealed class NotificationService : BackgroundService
         utcAnchor = new(this.timeProvider.GetUtcNow().ToUnixTimeSeconds(), Mono);
         snapshot = new() { ProgressStamp = Mono };
         this.tasks = tasks;
-        lanes = new(compat, Identity.ServerKey(host.SystemId), this.timeProvider, tasks);
+        string serverKey = Identity.ServerKey(host.SystemId);
+        if (compat is JellyfinCompat adapter)
+            adapter.AdminRevoked = id => ImmutableInterlocked.Update(ref admins,
+                static (a, hash) => a with { Hashes = a.Hashes.Remove(hash) }, Identity.UserHash(serverKey, id));
+        lanes = new(compat, serverKey, this.timeProvider, tasks);
         relayHealth = new(this.timeProvider);
         limiter = new(this.timeProvider); diagnostics = new(statePaths, this.timeProvider);
         channel = Channel.CreateBounded<Signal>(new BoundedChannelOptions(State.Capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest }, lost =>
@@ -369,20 +373,22 @@ public sealed class NotificationService : BackgroundService
                     lastAttempt = Mono; lastState = state;
                     try
                     {
+                        var previous = Volatile.Read(ref admins);
                         var sample = await lanes.Admins(ct);
                         var hashes = sample.Hashes;
                         bool overflow = hashes.Length > 64;
-                        Volatile.Write(ref admins, new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none"));
+                        // A revocation can arrive even after roster enumeration, before publication.
+                        AdminSnapshot next = new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none");
+                        if (!ReferenceEquals(Interlocked.CompareExchange(ref admins, next, previous), previous)) throw new LibraryPendingException();
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (LibraryPendingException)
                     {
-                        if (!lanes.Stuck && admins.ErrorCode == "requiredCallTimeout")
-                            Volatile.Write(ref admins, admins with { ErrorCode = "none" });
+                        if (!lanes.Stuck) ImmutableInterlocked.Update(ref admins, static a => a with { ErrorCode = "none" });
                     }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
-                    { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; Volatile.Write(ref admins, admins with { ErrorCode = cause }); diagnostics.Record(cause); }
+                    { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; ImmutableInterlocked.Update(ref admins, a => a with { ErrorCode = cause }); diagnostics.Record(cause); }
                     s = CurrentSnapshot();
                     string hash = Identity.Hash(config.Secret);
                     var bindings = s.Bindings.Where(b => b.SetupHash == hash).ToArray();
@@ -442,6 +448,7 @@ public sealed class NotificationService : BackgroundService
             }
             SetError("channelDropped");
         };
+        var failedBaselines = new HashSet<string>(StringComparer.Ordinal);
         Scan? scan = null;
         DailyAudit? audit = null;
         var pendingSignals = new Queue<Signal>();
@@ -717,7 +724,11 @@ public sealed class NotificationService : BackgroundService
                             inventoryComplete = true;
                             if (error == "inventoryIncomplete") SetError("none");
                             if (ReconcileInventory(journal, engine, poll, now, setupHash))
-                            { lanes.LibraryChanged(); reconcileAt = null; }
+                            {
+                                lanes.LibraryChanged();
+                                failedBaselines.RemoveWhere(id => !poll.Current.Any(l => l.Id == id));
+                                reconcileAt = null;
+                            }
                         }
                         else { inventoryComplete = false; Uncover("inventoryIncomplete"); }
                         inventoryAt = Mono;
@@ -820,13 +831,20 @@ public sealed class NotificationService : BackgroundService
                             var current = journal.State.Libraries[scan.Library.DirectoryKey];
                             journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
+                            else failedBaselines.Remove(scan.Library.Id);
                             scan = null;
                             if (inventoryComplete && retryAtInventory.Count == 0 && !lanes.Stuck && error is "libraryStalled" or "jellyfinStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
                         }
                     }
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (engine.LookupFailed(ex))
-                    { Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id); scan = null; }
+                    {
+                        if (scan is { Library.BaselineComplete: false } failed &&
+                            journal.State.Libraries.GetValueOrDefault(failed.Library.DirectoryKey)?.Id == failed.Library.Id)
+                            failedBaselines.Add(failed.Library.Id);
+                        Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id);
+                        scan = null;
+                    }
                 }
                 if (accessGeneration != lanes.Generation)
                 {
@@ -876,7 +894,8 @@ public sealed class NotificationService : BackgroundService
                 {
                     uncoveredStamp ??= Mono;
                     if (inventoryComplete && retryAtInventory.Count == 0 &&
-                        !journal.State.Libraries.Values.Any(l => l.BaselineComplete && !coverage.Contains(l.Id)))
+                        !journal.State.Libraries.Values.Any(l => !coverage.Contains(l.Id) &&
+                            (l.BaselineComplete || (l.Id != activeScan?.Library.Id && failedBaselines.Contains(l.Id)))))
                     {
                         if (refreshAdvanced) uncoveredStamp = Mono;
                         if (activeScan != null && baselines.TryGetValue(activeScan.Library.Id, out var baseline) &&

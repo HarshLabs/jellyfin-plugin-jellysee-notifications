@@ -4,6 +4,10 @@ using System.Net;
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
+using Jellyfin.Data;
+using Jellyfin.Data.Events;
+using Jellyfin.Database.Implementations.Enums;
+using User = Jellyfin.Database.Implementations.Entities.User;
 using Jellyfin.Plugin.JellySeeNotifications.Core;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
@@ -778,10 +782,83 @@ public sealed partial class ReliabilityTests
         finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public async Task UserUpdateDuringAdminLookupKeepsVerifiedListWithoutError()
+    private sealed class UpdatingUser() : User("old", "auth", "reset")
+    {
+        internal Action? OnCheck;
+        public override ICollection<Jellyfin.Database.Implementations.Entities.Permission> Permissions
+        {
+            get { Interlocked.Exchange(ref OnCheck, null)?.Invoke(); return base.Permissions; }
+        }
+    }
+
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task AdminLossBeforeHangSurvivesAnOlderLookupAndTheWarningDelay(bool disabled)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        var views = Directory.CreateDirectory(Path.Combine(temp.Path, "views"));
+        var old = new UpdatingUser { Id = Guid.NewGuid() };
+        var remaining = new User("remaining", "auth", "reset") { Id = Guid.NewGuid() };
+        old.SetPermission(PermissionKind.IsAdministrator, true);
+        remaining.SetPermission(PermissionKind.IsAdministrator, true);
+        EventHandler<GenericEventArgs<User>>? updated = null;
+        int hang = 0, entered = 0;
+        var manager = Proxy<IUserManager>((method, args) =>
+        {
+            if (method.Name == "add_OnUserUpdated") { updated = (EventHandler<GenericEventArgs<User>>)args![0]!; return null; }
+            if (method.Name == "remove_OnUserUpdated") return null;
+            if (Volatile.Read(ref hang) != 0) { Interlocked.Increment(ref entered); release.Wait(); }
+            return new User[] { old, remaining };
+        });
+        var adapter = new JellyfinCompat(Proxy<ILibraryManager>((_, _) => new List<MediaBrowser.Model.Entities.VirtualFolderInfo>()),
+            manager, Proxy<IServerApplicationPaths>((_, _) => views.FullName));
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, adapter: adapter);
+        await h.Service.StartAsync(default);
+        try
+        {
+            int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
+            await Pump(clock, () => Beats() == 1 && h.Service.Snapshot.UncoveredStamp is null);
+            Assert.Equal(2, h.Service.Snapshot.AdminUserHashes.Length);
+            long verified = h.Service.Snapshot.AdminStamp;
+            var changed = new User("changed", "auth", "reset") { Id = old.Id };
+            changed.SetPermission(PermissionKind.IsAdministrator, disabled);
+            changed.SetPermission(PermissionKind.IsDisabled, disabled);
+            void LoseAccess()
+            {
+                updated!(manager, new(changed));
+                Volatile.Write(ref hang, 1);
+            }
+            // Race a demotion after enumeration, while the old user's permissions are being read.
+            if (disabled) LoseAccess();
+            else
+            {
+                old.OnCheck = LoseAccess;
+                clock.Advance(TimeSpan.FromMinutes(10));
+                await Pump(clock, () => Beats() == 2);
+            }
+            await Pump(clock, () => Volatile.Read(ref entered) != 0);
+            for (int i = 0; i < 4; i++)
+            {
+                int before = Beats();
+                clock.Advance(TimeSpan.FromMinutes(11));
+                await Pump(clock, () => Beats() > before);
+                using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+                Assert.True(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+            }
+            // First heartbeat past the relay's 30-minute wait, 33 minutes after the first stuck report.
+            using var warning = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.Equal(Identity.UserHash(Identity.ServerKey("fixture"), remaining.Id),
+                Assert.Single(warning.RootElement.GetProperty("adminUserHashes").EnumerateArray()).GetString());
+            Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
+        }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task UserUpdateDuringAdminLookupKeepsVerifiedListWithoutError(bool previousTimeout)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
-        var fake = new CompatFake();
+        using var release = new ManualResetEventSlim();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] };
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
         Delegate? updated = null;
         int queries = 0;
@@ -798,24 +875,41 @@ public sealed partial class ReliabilityTests
         try
         {
             int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
-            await Pump(clock, () => Beats() == 1);
+            await Pump(clock, () => Beats() == 1 && h.Service.CoveredLibraries.Contains(Id(8)));
             long verified = h.Service.Snapshot.AdminStamp;
+            int pendingBeat = previousTimeout ? 3 : 2;
+            if (previousTimeout)
+            {
+                // Finish the periodic roster check before blocking the administrator lookup.
+                clock.Advance(TimeSpan.FromSeconds(580) - clock.GetElapsedTime(verified));
+                await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+                fake.Block = release; fake.BlockOp = "admins";
+                clock.Advance(TimeSpan.FromSeconds(20));
+                await Pump(clock, () => fake.Entered != 0);
+                clock.Advance(TimeSpan.FromSeconds(16));
+                await Pump(clock, () => Beats() == 2 && h.Service.CoveredLibraries.IsEmpty);
+                release.Set();
+                await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Service.Snapshot.ErrorCode == "requiredCallTimeout");
+                Assert.Equal("not", h.Service.Health().Health);
+            }
             fake.AdminLookup = adapter.AdminUserHashes;
             clock.Advance(TimeSpan.FromMinutes(10));
-            await Pump(clock, () => Beats() == 2);
+            await Pump(clock, () => Beats() == pendingBeat && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
             using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
             Assert.Equal(1, queries);
             Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
             Assert.Equal(UserHash, Assert.Single(beat.RootElement.GetProperty("adminUserHashes").EnumerateArray()).GetString());
             Assert.Equal("none", beat.RootElement.GetProperty("errorCode").GetString());
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
             Assert.Equal("none", h.Service.Snapshot.ErrorCode);
+            Assert.Equal("healthy", h.Service.Health().Health);
 
             clock.Advance(TimeSpan.FromMinutes(10));
-            await Pump(clock, () => Beats() == 3);
+            await Pump(clock, () => Beats() == pendingBeat + 1);
             Assert.Equal(2, queries);
             Assert.Empty(h.Service.Snapshot.AdminUserHashes);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); adapter.StopRoster(); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); adapter.StopRoster(); }
     }
 
     [Fact] public async Task LiveLaneRecoversAfterThirtyMinuteStallWithoutRestart()
@@ -1373,6 +1467,44 @@ public sealed partial class ReliabilityTests
             if (!firstInstall) Assert.Null(h.Service.Snapshot.UncoveredStamp);
             using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
             Assert.InRange(beat.RootElement.GetProperty("uncoveredAge").GetInt64(), 0, firstInstall ? 30 : 0);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task AnotherBaselineCannotHideAFailedLibrary(bool remove)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var a = FixtureLibrary(0) with { BaselineComplete = false };
+        var b = a with { DirectoryKey = Identity.Hash("second"), Id = Id(9) };
+        var fake = new CompatFake { Libraries = [a, b], DescribeFolders = [b.Id], FailingLibrary = a.Id };
+        for (int i = 1; i <= 50_000; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "reconcileFailed" && fake.Reads.Count > 0);
+            // B advances for over an hour, with every live call inside its 15-second deadline.
+            string? afterThirtyMinutes = null;
+            for (int i = 1; i <= 460; i++)
+            {
+                int before = fake.Reads.Count;
+                clock.Advance(TimeSpan.FromSeconds(8));
+                await Pump(clock, () => fake.Reads.Count > before);
+                if (i == 230) afterThirtyMinutes = h.Service.Health().Health;
+            }
+            Assert.Equal("not", afterThirtyMinutes);
+            Assert.Equal(2, h.Service.Snapshot.BaselineLibrariesRemaining);
+            Assert.Equal("not", h.Service.Health().Health);
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.True(beat.RootElement.GetProperty("uncoveredAge").GetInt64() > 1800);
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+
+            if (remove) fake.Libraries = [b];
+            else { fake.CensusIds = [Guid.ParseExact(Id(1), "N")]; fake.FailingLibrary = null; }
+            await Pump(clock, () => h.Service.Health().Health == "healthy");
+            if (remove) Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
+            else Assert.Contains(a.Id, h.Service.CoveredLibraries);
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
@@ -2616,6 +2748,7 @@ public sealed partial class ReliabilityTests
         internal IReadOnlyList<Guid>? CensusIds;
         internal Func<string, Guid[]>? Membership;
         internal string? BlockedLibrary;
+        internal volatile string? FailingLibrary;
         internal LibraryRoot[]? Roots;
         internal JellyfinCompat? InventorySource;
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
@@ -2673,7 +2806,7 @@ public sealed partial class ReliabilityTests
             Wait("inventory");
             return view;
         }
-        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return InventorySource?.Ids(libraryId) ?? Membership?.Invoke(libraryId) ?? CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
+        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (libraryId == FailingLibrary) throw new IOException(); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return InventorySource?.Ids(libraryId) ?? Membership?.Invoke(libraryId) ?? CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
     }
     private sealed class RecordingLog : ILogger<NotificationService>
     {
@@ -2701,7 +2834,7 @@ public sealed partial class ReliabilityTests
         internal ServiceHarness(string path, Clock clock, PluginConfiguration config, Func<(string Directory, string Root)>? paths = null,
             Func<TimeSpan, CancellationToken, Task>? retry = null, RecordingLog? logger = null,
             Func<string, string, CancellationToken, StateOwnership, Journal>? factory = null, CompatFake? compat = null,
-            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null)
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? send = null, ITaskManager? tasks = null, IJellyfinCompat? adapter = null)
         {
             Config = config; Compat = compat ?? new CompatFake();
             Relay = new RelayClient(new Handler(async (request, ct) =>
@@ -2724,7 +2857,7 @@ public sealed partial class ReliabilityTests
                 if (method.Name == "add_ItemUpdated") Updated += (EventHandler<ItemChangeEventArgs>)args![0]!;
                 if (method.Name == "remove_ItemUpdated") Updated -= (EventHandler<ItemChangeEventArgs>)args![0]!;
                 return null;
-            }), Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
+            }), adapter ?? Compat, Proxy<IServerApplicationHost>((_, _) => "fixture"), Relay, logger ?? new RecordingLog(),
                 () => config, paths ?? (() => (path, Path.GetDirectoryName(path)!)), TimeSpan.FromSeconds(3), retry, clock, tasks, openJournal: factory);
         }
         public void Dispose() { Service.Dispose(); Assert.True(Service.DiagnosticsStopped.Wait(TimeSpan.FromSeconds(3))); Relay.Dispose(); }
