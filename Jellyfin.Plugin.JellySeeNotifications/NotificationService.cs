@@ -320,6 +320,7 @@ public sealed class NotificationService : BackgroundService
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
         var baselineProgress = new Dictionary<string, int>(StringComparer.Ordinal);
+        var failedBaselines = new HashSet<string>(StringComparer.Ordinal);
         Scan? scan = null;
         var pendingSignals = new Queue<Signal>();
         using var pendingOwner = new PendingSignalOwner(this, pendingSignals);
@@ -494,6 +495,7 @@ public sealed class NotificationService : BackgroundService
                             {
                                 foreach (string id in baselineProgress.Keys.Where(id => !poll.Current.Any(l => l.Id == id)).ToArray())
                                     baselineProgress.Remove(id);
+                                failedBaselines.RemoveWhere(id => !poll.Current.Any(l => l.Id == id));
                                 reconcileAt = null;
                             }
                         }
@@ -550,13 +552,20 @@ public sealed class NotificationService : BackgroundService
                             if (journal.State.Libraries.TryGetValue(scan.Library.DirectoryKey, out var current))
                                 journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
+                            else failedBaselines.Remove(scan.Library.Id);
                             scan = null;
                             if (inventoryComplete && !lanes.Stuck && error is "libraryStalled" or "jellyfinStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
                         }
                     }
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (engine.LookupFailed(ex))
-                    { Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id); scan = null; }
+                    {
+                        if (scan is { Library.BaselineComplete: false } failed &&
+                            journal.State.Libraries.GetValueOrDefault(failed.Library.DirectoryKey)?.Id == failed.Library.Id)
+                            failedBaselines.Add(failed.Library.Id);
+                        Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id);
+                        scan = null;
+                    }
                 }
                 if ((Due(readyAt, 30) || readyRequested) && engine.BudgetAvailable())
                 {
@@ -580,7 +589,8 @@ public sealed class NotificationService : BackgroundService
                 {
                     uncoveredStamp ??= Mono;
                     if (inventoryComplete && activeScan is { Library.BaselineComplete: false } baseline &&
-                        !journal.State.Libraries.Values.Any(l => l.BaselineComplete && !coverage.Contains(l.Id)))
+                        !journal.State.Libraries.Values.Any(l => !coverage.Contains(l.Id) &&
+                            (l.BaselineComplete || (l.Id != baseline.Library.Id && failedBaselines.Contains(l.Id)))))
                     {
                         int position = baseline.Position + baseline.RemovalPosition;
                         if (position > baselineProgress.GetValueOrDefault(baseline.Library.Id))

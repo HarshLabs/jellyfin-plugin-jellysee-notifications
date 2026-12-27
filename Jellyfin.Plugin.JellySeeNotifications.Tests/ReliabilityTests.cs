@@ -1445,6 +1445,44 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task AnotherBaselineCannotHideAFailedLibrary(bool remove)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var a = FixtureLibrary(0) with { BaselineComplete = false };
+        var b = a with { DirectoryKey = Identity.Hash("second"), Id = Id(9) };
+        var fake = new CompatFake { Libraries = [a, b], DescribeFolders = [b.Id], FailingLibrary = a.Id };
+        for (int i = 1; i <= 800; i++) fake.Add(i);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "reconcileFailed" && fake.Reads.Count > 0);
+            // B advances for over an hour, with every live call inside its 15-second deadline.
+            string? afterThirtyMinutes = null;
+            for (int i = 1; i <= 460; i++)
+            {
+                int before = fake.Reads.Count;
+                clock.Advance(TimeSpan.FromSeconds(8));
+                await Pump(clock, () => fake.Reads.Count > before);
+                if (i == 230) afterThirtyMinutes = h.Service.Health().Health;
+            }
+            Assert.Equal("not", afterThirtyMinutes);
+            Assert.Equal(2, h.Service.Snapshot.BaselineLibrariesRemaining);
+            Assert.Equal("not", h.Service.Health().Health);
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.True(beat.RootElement.GetProperty("uncoveredAge").GetInt64() > 1800);
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+
+            if (remove) fake.Libraries = [b];
+            else { fake.CensusIds = []; fake.FailingLibrary = null; }
+            await Pump(clock, () => h.Service.Health().Health == "healthy");
+            if (remove) Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
+            else Assert.Contains(a.Id, h.Service.CoveredLibraries);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task RepeatingTheSameBaselinePrefixCannotHideAStall()
     {
         using var temp = new TempDirectory(); var clock = new Clock();
@@ -2669,6 +2707,7 @@ public sealed class ReliabilityTests
         internal string[] DescribeFolders = [Id(8)];
         internal IReadOnlyList<Guid>? CensusIds;
         internal string? BlockedLibrary;
+        internal volatile string? FailingLibrary;
         internal LibraryRoot[]? Roots;
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
         private void Wait(string op) { if (BlockOp != op) return; Interlocked.Increment(ref Entered); ThreadId = Environment.CurrentManagedThreadId; Block!.Wait(); }
@@ -2710,7 +2749,7 @@ public sealed class ReliabilityTests
         }
         public Library[] Inventory() => FailInventory ? throw new IOException("private-library-path") : Libraries;
         public InventoryView ReadInventory() => new(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
-        public IReadOnlyList<Guid> Ids(string libraryId) { if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
+        public IReadOnlyList<Guid> Ids(string libraryId) { if (libraryId == FailingLibrary) throw new IOException(); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
     }
     private sealed class RecordingLog : ILogger<NotificationService>
     {
