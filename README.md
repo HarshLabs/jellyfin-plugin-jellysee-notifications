@@ -1,12 +1,10 @@
 # JellySee Notifications
 
-Jellyfin plugin release 1.1.0.0 for audience-scoped library notifications in JellySee.
+Jellyfin plugin release 1.1.2.0 for audience-scoped library notifications in JellySee.
 Separate binaries support Jellyfin **10.11** (.NET 9, Controller/Model 10.11.0)
 and **12** (.NET 10, Controller/Model 12.0.0). The 10.11 DLL/package version is
-**1.1.0.0**; the 12 DLL/package version is **1.1.0.1**, so upgrading the server
+**1.1.2.0** and the 12 version is **1.1.2.1**, so upgrading the server
 also offers a strictly newer compatible plugin. Jellyfin 10.10 is unsupported.
-Version 1.1.0 adds supervised recovery, independent v3 health, entitled outage
-summaries, quiet moves and authenticated recipient binding.
 See [the changelog](CHANGELOG.md).
 
 ## Configuration
@@ -51,8 +49,13 @@ thirty minutes. Disabled users are excluded. Addition audiences require both
 `IsVisibleStandalone(user)` and a visible `CollectionFolder` returned by Jellyfin;
 there is no additional interpretation of library allowlists or blocklists.
 Removal audiences use current access to the indexed logical libraries.
-The live worker reuses the user roster for up to twenty seconds. A Jellyfin
-user update invalidates it immediately.
+For a new title or administrator check, the worker uses a user list read at
+or after the time the check was queued. Checks already waiting can share one
+query. This picks up policy changes even on Jellyfin 10.11 and 12.0, which
+do not signal them. A user update event invalidates the cached list and
+in-memory audience results. The table of user ID hashes can be reused for
+twenty seconds. Previously evaluated audiences, including those saved for
+delivery, can remain valid for up to twenty minutes.
 
 One processing loop owns notification state. Callbacks enqueue bounded signals
 with immutable receipt time and coverage. Census and live metadata calls run on
@@ -129,33 +132,41 @@ normally, subject to the thirty-minute audible deadline. ItemUpdated re-evaluate
 pending readiness immediately; the thirty-second tick remains the backstop.
 Bulk removal windows retain their per-library audiences.
 
-The sender flushes after sixty seconds of quiet or five minutes from the oldest
-pending occurrence. Batches contain at most fifty events and 48 KiB of encoded
-UTF-8 JSON. User hashes are remapped into each request's users table using an
-LSB-first bitmap. Audiences older than twenty minutes, or more than two minutes
-in the future, are re-evaluated before sending. Only acknowledgement IDs present
-in the request retire outbox entries. Response reads are limited to 16 KiB and
-acknowledgements have a strict schema. Network errors, 429 and 5xx back off with
-jitter and respect Retry-After. Other HTTP failures re-probe after fifteen minutes, honoring longer relay backoff;
-a configuration change or success resets the schedule. Work expires twenty-four hours after queuing.
-Events and bindings share twenty requests per sliding minute. Independent v3
-heartbeats run every ten minutes with a twenty-minute lease, progress, boot id,
-real assembly version, current verified admin hashes and last-known counters.
-One monotonic limiter caps all attempts at twelve/hour across worker sessions.
-The first heartbeat waits up to thirty seconds for storage. If the admin lookup
-fails, the last verified set expires thirty minutes after verification.
+The first eligible event for a setup starts a one-second batching window.
+Later events do not extend it. Each batch holds at most fifty events and
+48 KiB of UTF-8 JSON. User hashes map to the request's users table through
+an LSB-first bitmap. Audiences older than twenty minutes or more than two
+minutes in the future are re-evaluated before sending. Only acknowledged
+IDs from the request retire outbox entries. The response limit is 32 KiB
+for binding reports and 16 KiB for events and heartbeats.
+
+Event and binding requests share a limit of twenty per rolling minute.
+Events can use at most ten. While events are waiting, binding reports can
+also use at most ten. These limits and retry delays can postpone delivery.
+Network errors, 429 and 5xx responses trigger backoff. Other HTTP failures
+delay retries by fifteen minutes. Longer Retry-After delays take precedence.
+Work expires twenty-four hours after queuing.
+
+Independent v3 heartbeats run every ten minutes with a twenty-minute lease.
+They report progress, boot ID, assembly version, administrator hashes and
+last-known counters. Heartbeat attempts are limited to twelve per rolling
+hour across worker sessions. The first heartbeat waits up to thirty seconds
+for storage. If administrator lookup fails, heartbeats carry the last verified
+list for up to one hour from verification to cover the relay's warning delay.
 
 Two consecutive credential rejections fail local health immediately. Other
 relay failures require both two consecutive failed exchanges and fifteen
 minutes since the last success (or the first failure if none has succeeded).
 A successful exchange on any route resets the streak for the current setup.
 
-Ten minutes of failed roster lookups, item reads or audience evaluations
-fail local health and set `requiredCallStuck`. Each kind has its own timer.
-A successful evaluation clears its timer even for a different title.
-An unevaluated or failing addition also fails local health after twenty
-minutes, while it can still alert. A deliberate wait for a possible move
-or a successfully evaluated empty audience does not count as a failure.
+Ten minutes of failed roster lookups set `requiredCallStuck` and fail local
+health. Item reads and audience checks have separate ten-minute timers.
+Each requires failures on at least two outstanding notices. Only a newer
+successful check of the same kind clears those failures. An unevaluated
+or failing addition also fails local health after twenty minutes while it
+can still alert. This alone does not trigger an administrator warning. A deliberate
+wait for a possible move or a verified empty audience does not count as a
+failure.
 
 A refresh of covered libraries does not count as lost coverage. During initial indexing,
 new progress resets the thirty-minute coverage timer.
@@ -181,11 +192,12 @@ are bounded at 192 MiB each and 128 KiB per JSON record. The journal compacts at
 4,096 transitions or 96 MiB, and the dashboard/heartbeat report actual state bytes.
 In-memory dictionaries have .NET object overhead beyond the raw IDs.
 
-The journal stores only a hash of the setup secret. On rotation, up to twenty
-retired credentials in the elevated Jellyfin configuration remain eligible for
-twenty-four hours so their pending occurrences keep their original setup identity across a
-restart. Each setup has independent retry scheduling; work is never redirected
-under a replacement secret. Retired credentials never appear in the page's input
+The journal stores only a hash of the setup secret. Jellyfin's elevated
+configuration supports the current setup plus up to nineteen retired setups.
+Retired credentials remain eligible for up to twenty-four hours so pending
+occurrences keep their original setup identity across a restart. Each setup has
+its own retry schedule. Pending work keeps its original secret.
+Retired credentials never appear in the page's input
 or status, journal, outbox or HTTP bodies. Disabling notifications stops all setups.
 
 Crashes before a callback reaches disk can be recovered by startup reconciliation.
@@ -198,9 +210,12 @@ Observed matching moves are quiet; unobserved changes use the recovery rules.
 
 ## Trust boundary and privacy
 
-Only server/item/series/library IDs, event IDs, types, lifecycle counters, timestamps,
-eight-byte user hashes, audience bitmaps and fixed health values leave the server.
-The relay also sees the server's network address. Hashes are pseudonymous, not
+Events send server, item, series, library and event IDs, types, lifecycle
+counters, timestamps, eight-byte user hashes and audience bitmaps. Summaries
+include a profile ID and presentation key. Binding reports and heartbeats
+send registration and profile IDs with their user hashes. Heartbeats also
+include administrator hashes, health values, plugin version and boot ID.
+The relay sees the server's network address. Hashes are pseudonymous, not
 secret. Titles, filenames, paths, ratings, tags and usernames are neither sent nor
 logged. Library paths and configuration-directory names are fingerprinted before
 local persistence. The secret exists in Jellyfin's administrator-protected plugin
@@ -233,7 +248,7 @@ Packaging checks run offline. Tests use fake transports and need no running serv
 To prepare archives after a Release build:
 
 ```sh
-python3 scripts/package.py --version 1.1.0.0 --notes path/to/release-notes.txt
+python3 scripts/package.py --version 1.1.2.0 --notes path/to/release-notes.txt
 ```
 
 The package contains the plugin DLL, `meta.json` and license; it excludes Jellyfin
