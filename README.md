@@ -56,8 +56,9 @@ user update invalidates it immediately.
 
 One processing loop owns notification state. Callbacks enqueue bounded signals
 with immutable receipt time and coverage. Census and live metadata calls run on
-two fixed, bounded threads; Ids has a 120-second deadline and other calls fifteen
-seconds. Pending calls yield the processing slice, whose work budget is two seconds.
+separate fixed workers with bounded queues. A third worker handles only the daily
+metadata audit. A blocked audit does not prevent live work or membership checks.
+ID queries have a 120-second deadline and other calls have fifteen seconds. Pending calls yield the processing slice, whose work budget is two seconds.
 A separate heartbeat lane continues through blocked library, sender and state work.
 The durable journal records transitions before changing the index. Checksums,
 streaming reads, per-record limits, an atomic snapshot rename and a complete
@@ -92,17 +93,25 @@ re-upgrade resumes v6. Unreleased v4/v5 state is not imported.
 See [storage details](docs/state-storage.md) for containment, atomic replacement,
 recovery and residual filesystem limits.
 
-An initial baseline indexes existing titles without announcing historical imports.
-It resumes from persisted discovery knowledge after a restart. Each library has
-one unpaged, server-wide, ids-only `GetItemIds` query using its physical roots;
-only logical CollectionFolder IDs appear in events. Passes run at startup and
-on a fifteen-minute schedule.
-Timer, inventory and dirty requests coalesce into a follow-up pass while the
-current scan and its unvisited libraries finish, even if a pass exceeds fifteen minutes.
-Each slice processes up to 1,000 titles within its elapsed budget. Container
-changes request a coalesced follow-up pass; the active pass and unvisited tail
-retain their cursors. Every regular pass also refreshes folder and
-provider fingerprints, covering the daily full-reconcile requirement.
+The initial baseline indexes existing titles silently. New libraries and changes
+to the configured roots require a fresh baseline. Imports from a new root stay
+silent even if Jellyfin announces them before inventory catches up. If a library
+refresh is running, baseline completion waits for a pass after it ends.
+
+At startup and every fifteen minutes the plugin compares IDs using one unpaged
+`GetItemIds` query per library over its physical roots. Unresolved or incomplete
+root mappings cannot prove membership. Each completed comparison renews
+coverage. The plugin reads unknown IDs and verifies missing titles globally
+before removing or rerouting them. Only logical CollectionFolder IDs appear in
+events. Comparisons preserve the unvisited libraries when new requests arrive.
+
+Metadata updates coalesce by ID separately from additions and removals.
+Library folder changes request a comparison. On 10.11, removing a series or
+season also requests one for its containing libraries because episode callbacks
+can be missing. Playlist and collection edits request none. Baseline and repair
+reads run in groups of up to 100, with changed index entries committed together.
+An audit spread over each day refreshes folder and provider fingerprints for
+updates missed by the callbacks.
 
 Library inventory is checked every two minutes using `GetVirtualFolders()` plus
 strict directory enumeration and shortcut counts. Two consecutive complete empty
@@ -113,7 +122,9 @@ cannot conceal a deleted library. A library disappearance journals one
 
 Coverage requires a complete, successful, durably committed pass in the current
 subscribed worker session. Drops, failed/incomplete censuses, required-call
-failures and restarts uncover libraries. Callbacks received uncovered are recovery;
+failures and restarts uncover libraries. Losing a queued addition uncovers its
+libraries, or all libraries if its routes are still unknown. Outside initial
+imports, callbacks received uncovered enter recovery. Ordinary
 reconcile discoveries are live only with covered membership and a previous complete
 pass no more than thirty minutes old. `FirstSeenAt` never changes during retries.
 Recovery and expired additions produce one generic, currently entitled summary per
