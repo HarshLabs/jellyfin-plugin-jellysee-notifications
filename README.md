@@ -103,9 +103,11 @@ a successful library refresh that started after discovery. Waiting for that
 first refresh to start does not count as an outage.
 
 At startup and every fifteen minutes the plugin compares IDs using one unpaged
-`GetItemIds` query per library over its physical roots. Unresolved or incomplete
-root mappings cannot prove membership. Each completed comparison renews
-coverage. The plugin reads unknown IDs and verifies missing titles globally
+`GetItemIds` query per library over its physical roots. If Jellyfin has mapped
+only some configured folders, those folders get coverage. The others import
+silently when Jellyfin maps them. A library with no physical roots remains
+uncovered. Failed comparisons retry for that library at the next inventory.
+Each completed comparison renews coverage. The plugin reads unknown IDs and verifies missing titles globally
 before removing or rerouting them. Only logical CollectionFolder IDs appear in
 events. Comparisons preserve the unvisited libraries when new requests arrive.
 

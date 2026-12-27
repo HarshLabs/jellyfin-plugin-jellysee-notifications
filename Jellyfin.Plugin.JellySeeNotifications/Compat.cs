@@ -13,7 +13,7 @@ using Jellyfin.Plugin.JellySeeNotifications.Core;
 
 namespace Jellyfin.Plugin.JellySeeNotifications;
 
-public sealed record LibraryRoot(string Id, string Path);
+public sealed record LibraryRoot(string Id, string Path, bool Resolved = true);
 public sealed record InventoryView(Library[] Libraries, LibraryRoot[] Roots);
 
 public interface IJellyfinCompat
@@ -98,6 +98,9 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     }
     // Inventory and membership queries run serially on the census lane.
     private LibraryRoot[] roots = [];
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private string? PhysicalPath(Guid id) => library.GetItemById(id) is Folder { Path: { } path }
+        ? Path.TrimEndingDirectorySeparator(path) : null;
     public Library[] Inventory() => ReadInventory().Libraries;
     public InventoryView ReadInventory()
     {
@@ -115,8 +118,24 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
             int links = Directory.GetFiles(dir, "*", options).Count(p => Path.GetExtension(p).Equals(".mblink", StringComparison.OrdinalIgnoreCase));
             if (info.Locations is null || links != info.Locations.Length || info.Locations.Length > 1024) throw new IOException("Incomplete library locations");
             string logicalId = Guid.TryParse(info.ItemId, out var id) ? id.ToString("N") : "";
-            foreach (string location in info.Locations) roots.Add(new(logicalId, location));
-            inventory.Add(new(Identity.Hash(Path.GetFileName(dir)), logicalId, info.Locations.Select(Identity.Hash).Order().ToArray(), info.LibraryOptions?.Enabled ?? true, false));
+            // A configured shortcut need not have a physical parent yet. Distinguish
+            // that path in the existing fingerprint so resolution starts a silent
+            // baseline even across restarts. Never probe the mount ourselves.
+            HashSet<string>? mapped = null;
+            if (info.Locations.Length > 1 && logicalId.Length != 0 && Get(logicalId) is CollectionFolder folder)
+            {
+                var physical = folder.PhysicalFolderIds.ToArray();
+                if (physical.Length < info.Locations.Length)
+                    mapped = physical.Select(PhysicalPath).OfType<string>().ToHashSet(PathComparer);
+            }
+            List<string> locations = [];
+            foreach (string location in info.Locations)
+            {
+                bool resolved = mapped == null || mapped.Contains(Path.TrimEndingDirectorySeparator(location));
+                roots.Add(new(logicalId, location, resolved));
+                locations.Add(Identity.Hash(resolved ? location : "\0" + location));
+            }
+            inventory.Add(new(Identity.Hash(Path.GetFileName(dir)), logicalId, locations.Order().ToArray(), info.LibraryOptions?.Enabled ?? true, false));
         }
         // Detect a mutation during either enumeration; never mistake a partial poll for a deletion.
         if (!directories.Order().SequenceEqual(Directory.GetDirectories(root, "*", options).Order())) throw new IOException("Unstable library inventory");
@@ -130,13 +149,12 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         // Match LibraryManager.GetTopParentIdsForQuery(CollectionFolder) explicitly.
         var physical = folder.PhysicalFolderIds.ToArray();
         if (physical.Length == 0) throw new IOException("Physical folders are not resolved");
-        var expected = roots.Where(r => r.Id == libraryId).Select(r => Path.TrimEndingDirectorySeparator(r.Path))
-            .ToHashSet(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        if (expected.Count != 0)
+        var configured = roots.Where(r => r.Id == libraryId).ToArray();
+        if (configured.Length != 0)
         {
-            var resolved = physical.Select(id => library.GetItemById(id) is Folder { Path: { } path }
-                ? Path.TrimEndingDirectorySeparator(path) : throw new IOException("Missing physical folder"));
-            if (!expected.SetEquals(resolved)) throw new IOException("Physical folders changed");
+            var expected = configured.Where(r => r.Resolved).Select(r => Path.TrimEndingDirectorySeparator(r.Path)).ToHashSet(PathComparer);
+            if (!expected.SetEquals(physical.Select(id => PhysicalPath(id) ?? throw new IOException("Missing physical folder"))))
+                throw new IOException("Physical folders changed");
         }
         return library.GetItemIds(new InternalItemsQuery
         {

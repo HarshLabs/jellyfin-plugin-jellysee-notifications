@@ -2325,6 +2325,7 @@ public sealed partial class ReliabilityTests
         internal Func<string, Guid[]>? Membership;
         internal string? BlockedLibrary;
         internal LibraryRoot[]? Roots;
+        internal JellyfinCompat? InventorySource;
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
         private void Wait(string op) { if (BlockOp != op) return; Interlocked.Increment(ref Entered); ThreadId = Environment.CurrentManagedThreadId; Block!.Wait(); }
         internal void Add(int id) => Items[Id(id)] = new Movie { Id = Guid.ParseExact(Id(id), "N"), Path = Path.Combine(Path.GetTempPath(), "jellysee-fixture-library", id + ".mkv") };
@@ -2345,11 +2346,12 @@ public sealed partial class ReliabilityTests
         public Library[] Inventory() { Interlocked.Increment(ref Polls); return FailInventory ? throw new IOException("private-library-path") : Libraries; }
         public InventoryView ReadInventory()
         {
+            if (InventorySource != null) return InventorySource.ReadInventory();
             var view = new InventoryView(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
             Wait("inventory");
             return view;
         }
-        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return Membership?.Invoke(libraryId) ?? CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
+        public IReadOnlyList<Guid> Ids(string libraryId) { Queries.Enqueue(libraryId); if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return InventorySource?.Ids(libraryId) ?? Membership?.Invoke(libraryId) ?? CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }
     }
     private sealed class RecordingLog : ILogger<NotificationService>
     {

@@ -192,7 +192,7 @@ public sealed class NotificationService : BackgroundService
             string id = item.Id.ToString("N");
             string? unresolved = null;
             var roots = MatchingRoots(item.Path).ToArray();
-            string origin = roots.Length != 0 && roots.All(r => covered.Contains(r.Id)) ? "live" : "recovery";
+            string origin = roots.Length != 0 && roots.All(r => r.Resolved && covered.Contains(r.Id)) ? "live" : "recovery";
             if (op == "add")
             {
                 if (DuringImport(roots)) return;
@@ -225,8 +225,12 @@ public sealed class NotificationService : BackgroundService
     // the ID query, require a fresh snapshot before sealing that baseline.
     private bool DuringImport(LibraryRoot[] roots)
     {
-        if (roots.Length == 0 || !roots.All(importing.Contains)) return false;
-        foreach (var root in roots) baselines[root.Id].Version++;
+        if (roots.Length == 0 || !roots.All(r => !r.Resolved || importing.Contains(r))) return false;
+        foreach (var root in roots)
+        {
+            if (root.Resolved) baselines[root.Id].Version++;
+            else inventoryChanged = true;
+        }
         return true;
     }
     private void CompleteSignal(Signal signal)
@@ -668,7 +672,7 @@ public sealed class NotificationService : BackgroundService
                                 {
                                     if (!baselines.TryAdd(next.Id, new())) continue;
                                     var prior = journal.State.Libraries.GetValueOrDefault(next.DirectoryKey);
-                                    foreach (var root in libraryRoots.Where(r => r.Id == next.Id))
+                                    foreach (var root in libraryRoots.Where(r => r.Id == next.Id && r.Resolved))
                                         if (prior is not { BaselineComplete: true } || !prior.Locations.Contains(Identity.Hash(root.Path)))
                                             importing.Add(root);
                                 }

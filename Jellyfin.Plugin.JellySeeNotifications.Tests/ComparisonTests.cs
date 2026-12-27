@@ -295,7 +295,7 @@ public sealed partial class ReliabilityTests
         finally { await h.Service.StopAsync(default); }
     }
 
-    [Fact] public async Task PhysicalMappingMustMatchAllConfiguredRoots()
+    [Fact] public async Task PhysicalMappingMustMatchTheResolvedInventory()
     {
         using var temp = new TempDirectory();
         var dir = Directory.CreateDirectory(Path.Combine(temp.Path, "Movies"));
@@ -316,8 +316,10 @@ public sealed partial class ReliabilityTests
             Stub.Create<MediaBrowser.Controller.IServerApplicationPaths>((_, _) => temp.Path));
         using var lanes = new LibraryLanes(compat, "fixture", new Clock());
         await Poll(() => lanes.Inventory());
-        await Assert.ThrowsAsync<IOException>(() => Poll(() => lanes.Ids(Id(8))));
+        await Poll(() => Assert.Empty(lanes.Ids(Id(8))));
         folder.PhysicalFolderIds = [one.Id, two.Id];
+        await Assert.ThrowsAsync<IOException>(() => Poll(() => lanes.Ids(Id(8))));
+        await Poll(() => lanes.Inventory());
         await Poll(() => Assert.Empty(lanes.Ids(Id(8))));
     }
 
@@ -576,5 +578,59 @@ public sealed partial class ReliabilityTests
             Assert.Single(fake.Queries);
         }
         finally { await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public async Task MissingSecondRootAllowsLiveAlertsAndLaterImportsSilently()
+    {
+        using var temp = new TempDirectory(); using var views = new TempDirectory();
+        var dir = Directory.CreateDirectory(Path.Combine(views.Path, "Movies"));
+        File.WriteAllText(Path.Combine(dir.FullName, "one.mblink"), "/one");
+        File.WriteAllText(Path.Combine(dir.FullName, "two.mblink"), "/two");
+        var info = new MediaBrowser.Model.Entities.VirtualFolderInfo { Name = "Movies", ItemId = Id(8), Locations = ["/one", "/two"] };
+        var one = new Folder { Id = Guid.NewGuid(), Path = "/one" };
+        var two = new Folder { Id = Guid.NewGuid(), Path = "/two" };
+        var folder = new CollectionFolder { Id = Guid.ParseExact(Id(8), "N"), PhysicalFolderIds = [one.Id] };
+        var clock = new Clock(); var fake = new CompatFake();
+        void Add(int id, string root)
+        {
+            fake.Add(id); fake.Items[Id(id)].Path = root + "/" + id + ".mkv";
+        }
+        Add(1, "/one");
+        var manager = Stub.Create<ILibraryManager>((method, args) => method.Name switch
+        {
+            "GetItemById" => (Guid)args![0]! == folder.Id ? folder : (Guid)args[0]! == one.Id ? one : two,
+            "GetVirtualFolders" => new List<MediaBrowser.Model.Entities.VirtualFolderInfo> { info },
+            "GetItemIds" => fake.Items.Values.Where(i => i.Path.StartsWith("/one/", StringComparison.Ordinal) ||
+                ((InternalItemsQuery)args![0]!).TopParentIds.Contains(two.Id)).Select(i => i.Id).ToArray(),
+            _ => throw new NotSupportedException()
+        });
+        fake.InventorySource = new JellyfinCompat(manager, Stub.Create<IUserManager>((_, _) => null),
+            Stub.Create<MediaBrowser.Controller.IServerApplicationPaths>((_, _) => views.Path));
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => fake.Queries.Count > 0);
+            await Tick(clock);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            Assert.Equal(1, h.Service.Snapshot.IndexCount);
+            Add(2, "/one"); h.EmitAdd(2);
+            await Pump(clock, () => SentEvents(h).Any());
+            Assert.Equal("live", Assert.Single(SentEvents(h)).GetProperty("origin").GetString());
+            Add(3, "/two"); h.EmitAdd(3);
+            await Tick(clock);
+            Assert.Single(SentEvents(h));
+            Assert.Equal(2, h.Service.Snapshot.IndexCount);
+            folder.PhysicalFolderIds = [one.Id, two.Id];
+            Add(4, "/two"); h.EmitAdd(4);
+            clock.Advance(TimeSpan.FromSeconds(121));
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 4 && h.Service.CoveredLibraries.Contains(Id(8)));
+            Add(5, "/two"); h.EmitAdd(5);
+            await Pump(clock, () => SentEvents(h).Count() >= 2);
+            Assert.Equal(new[] { Id(2), Id(5) }, SentEvents(h).Select(e => e.GetProperty("id").GetString()));
+        }
+        finally { await h.Service.StopAsync(default); }
+        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        Assert.Empty(j.State.RecoveryItems);
     }
 }
