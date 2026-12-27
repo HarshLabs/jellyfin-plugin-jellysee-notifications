@@ -30,31 +30,41 @@ public sealed class Engine
         .Where(n => n.Stage == "pendingAdd" && n.EnqueuedSeq > State.Health.QuietThroughSeq &&
             Rules.Audible(n, now) && !waitingAdds.Contains(n.EventId)).MinBy(n => n.FirstSeenAt);
 
-    // A successful read of another item (or metadata for a failed audience)
-    // is not evidence that this required evaluation has recovered.
     private readonly TimeProvider clock;
-    private readonly Dictionary<(string EventId, bool Audience), long> failedEvaluations = [];
+    // A success proves that kind of evaluation works. Keep failures by notice
+    // only so retiring work can end a streak even without another evaluation.
+    private readonly Dictionary<string, long> failedReads = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> failedAudiences = new(StringComparer.Ordinal);
     internal long? EvaluationFailure
     {
         get
         {
-            foreach (var key in failedEvaluations.Keys)
-                if (!State.Notices.ContainsKey(key.EventId)) failedEvaluations.Remove(key);
-            return failedEvaluations.Count == 0 ? null : failedEvaluations.Values.Min();
+            long? oldest = null;
+            Include(failedReads);
+            Include(failedAudiences);
+            return oldest;
+
+            void Include(Dictionary<string, long> failures)
+            {
+                foreach (var (id, stamp) in failures)
+                {
+                    if (!State.Notices.ContainsKey(id)) failures.Remove(id);
+                    else if (oldest is null || stamp < oldest) oldest = stamp;
+                }
+            }
         }
     }
-    private T Evaluate<T>(Notice notice, bool audience, Func<T> read)
+    private T Evaluate<T>(Notice notice, Dictionary<string, long> failures, Func<T> read)
     {
-        var key = (notice.EventId, audience);
         try
         {
             T result = read();
-            failedEvaluations.Remove(key);
+            failures.Clear();
             return result;
         }
         catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException or OperationCanceledException or OutOfMemoryException or StatePersistenceException))
         {
-            failedEvaluations.TryAdd(key, clock.GetTimestamp());
+            failures.TryAdd(notice.EventId, clock.GetTimestamp());
             throw;
         }
     }
@@ -230,7 +240,7 @@ public sealed class Engine
             bool wasWaiting = waitingAdds.Remove(n.EventId);
             try
             {
-                var item = Evaluate(n, false, () => source.Read(n.Id!, n.FirstSeenAt, now));
+                var item = Evaluate(n, failedReads, () => source.Read(n.Id!, n.FirstSeenAt, now));
                 if (item is null) { Retire(n.EventId); continue; }
                 // Fingerprint a discovered replacement before readiness can delay it.
                 var description = item.Title;
@@ -286,7 +296,7 @@ public sealed class Engine
                         if (departed.Length == 0) Retire(held.EventId);
                         else Put(held with { Folders = departed, Quiet = true });
                     }
-                var audience = Evaluate(n, true, () => source.Audience(n.Id, description.Folders, now));
+                var audience = Evaluate(n, failedAudiences, () => source.Audience(n.Id, description.Folders, now));
                 if (audience.Length == 0)
                 {
                     if (Rules.AudienceExpired(n, now)) Drop(n.EventId);
@@ -334,7 +344,7 @@ public sealed class Engine
             if (now < window[^1].QueuedAt + 600 || !Rules.Bulk(window, folder)) continue;
             try
             {
-                var audience = Evaluate(window[0], true, () => source.Audience(null, [folder], now));
+                var audience = Evaluate(window[0], failedAudiences, () => source.Audience(null, [folder], now));
                 if (audience.Length == 0 && now - start < 1800) continue;
                 Notice bulk = new()
                 {
@@ -362,7 +372,7 @@ public sealed class Engine
             })) continue;
             try
             {
-                var audience = Evaluate(n, true, () => source.Audience(null, n.Folders, now));
+                var audience = Evaluate(n, failedAudiences, () => source.Audience(null, n.Folders, now));
                 if (audience.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId); continue; }
                 Put(n with { Stage = "outbox", ReadyAt = now, Audience = audience, At = source.AudienceEvaluatedAt(null, n.Folders, now) });
             }
@@ -407,9 +417,9 @@ public sealed class Engine
         if (!Rules.Audible(n, now)) n = n with { Quiet = true };
         if (!Rules.Stale(n.At, now)) return n;
         if (n.Op == "rmlibrary") { var freshLibrary = n with { At = now }; Put(freshLibrary); return freshLibrary; }
-        var item = n.Op == "add" ? Evaluate(n, false, () => source.Read(n.Id!, n.FirstSeenAt, now)) : null;
+        var item = n.Op == "add" ? Evaluate(n, failedReads, () => source.Read(n.Id!, n.FirstSeenAt, now)) : null;
         if (n.Op == "add" && item is null) { Drop(n.EventId); return null; }
-        string[] audienceNow = Evaluate(n, true, () => source.Audience(n.Op == "add" ? n.Id : null, n.Folders, now));
+        string[] audienceNow = Evaluate(n, failedAudiences, () => source.Audience(n.Op == "add" ? n.Id : null, n.Folders, now));
         if (audienceNow.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId); return null; }
         var fresh = n with { At = source.AudienceEvaluatedAt(n.Op == "add" ? n.Id : null, n.Folders, now), Audience = audienceNow }; Put(fresh); return fresh;
     }
@@ -462,6 +472,7 @@ public sealed class Engine
             try
             {
                 var audience = source.Audience(id, [], now);
+                failedAudiences.Clear();
                 long at = source.AudienceEvaluatedAt(id, now);
                 foreach (var user in audience) cursor.Proofs[user] = Math.Max(cursor.Proofs.GetValueOrDefault(user), at);
             }

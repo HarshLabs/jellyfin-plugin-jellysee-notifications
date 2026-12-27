@@ -184,7 +184,7 @@ public static class Heartbeat
     }
     internal static long Age(TimeProvider clock, long? stamp) => stamp is null ? 0 : Math.Clamp((long)clock.GetElapsedTime(stamp.Value).TotalSeconds, 0, 86400);
     private static bool RequiredCallStuck(RuntimeSnapshot s, TimeProvider clock, bool stuck) =>
-        stuck || Age(clock, s.RequiredFailureStamp) >= 300 ||
+        stuck || Age(clock, s.RequiredFailureStamp) >= 600 ||
         s.ErrorCode is "requiredCallTimeout" or "libraryStalled" or "jellyfinStalled";
 
     internal static bool Healthy(RuntimeSnapshot s, TimeProvider clock, bool stuck) =>

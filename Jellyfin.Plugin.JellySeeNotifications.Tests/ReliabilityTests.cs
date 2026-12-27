@@ -860,8 +860,8 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Theory] [InlineData("roster")] [InlineData("metadata")] [InlineData("audience")]
-    public async Task RequiredWorkFailureSurvivesUnrelatedSuccessUntilRepair(string failure)
+    [Theory] [InlineData("metadata")] [InlineData("audience")]
+    public async Task RequiredWorkFailureSurvivesOnlyUntilTheSameKindSucceeds(string failure)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
         Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds(), binding: true);
@@ -871,23 +871,85 @@ public sealed class ReliabilityTests
         try
         {
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Posts.Any(p => p.Route == "heartbeat"));
+            // A removal needs only an audience. The broken audience case still reads metadata.
+            if (failure == "metadata")
+            {
+                Assert.True(fake.Items.TryRemove(Id(1), out var removed));
+                h.EmitRemove(removed);
+            }
             fake.Failure = failure;
-            for (int i = 0; i < 35; i++) { clock.Advance(TimeSpan.FromSeconds(1)); await Task.Delay(5); }
+            long start = clock.GetTimestamp();
+            fake.Add(2); h.EmitAdd(2);
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "itemEvaluationFailed");
+            long? since = h.Service.Snapshot.RequiredFailureStamp;
+            Assert.NotNull(since);
+            await AdvanceTo(clock, h, start, 660);
+            if (failure == "metadata")
+                await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "rm"));
+            else Assert.True(fake.Reads.Count(id => id == Id(2)) > 1);
+            Assert.Equal(since, h.Service.Snapshot.RequiredFailureStamp);
+            Assert.Equal("not", h.Service.Health().Health);
+
+            async Task DeliverAnotherTitle(int id)
+            {
+                fake.Add(id); h.EmitAdd(id);
+                await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("id").GetString() == Id(id)));
+                Assert.True(h.Service.Snapshot.RequiredFailureStamp is not long stamp || stamp > since);
+            }
+            await DeliverAnotherTitle(3);
+            Assert.Equal("healthy", h.Service.Health().Health);
+            // The broken title still matters locally after the grace period, only while audible.
+            if (failure == "metadata") fake.CensusIds = [fake.Items[Id(3)].Id];
+            await AdvanceTo(clock, h, start, 1100);
+            await DeliverAnotherTitle(4);
+            Assert.Equal("healthy", h.Service.Health().Health);
+            await AdvanceTo(clock, h, start, 1230);
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.NotNull(h.Service.Snapshot.OldestAdditionStamp);
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+            await AdvanceTo(clock, h, start, 1500);
+            await DeliverAnotherTitle(5);
+            await AdvanceTo(clock, h, start, 1810);
+            Assert.Null(h.Service.Snapshot.OldestAdditionStamp);
+            Assert.Equal("healthy", h.Service.Health().Health);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Theory] [InlineData("roster")] [InlineData("audience")]
+    public async Task RequiredWorkFailureWaitsTenMinutesAndRecoversAtTwelve(string failure)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds(), binding: true);
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] }; fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Posts.Any(p => p.Route == "heartbeat"));
+            // Start shortly before a heartbeat so the following one samples a sustained outage.
+            await AdvanceTo(clock, h, clock.GetTimestamp(), 540);
+            fake.Failure = failure;
+            await AdvanceTo(clock, h, clock.GetTimestamp(), 25);
             fake.Add(2); h.EmitAdd(2);
             string cause = failure == "roster" ? "adapterUnavailable" : "itemEvaluationFailed";
             await Pump(clock, () => h.Service.Snapshot.ErrorCode == cause);
+            long since = h.Service.Snapshot.RequiredFailureStamp!.Value;
+            await AdvanceTo(clock, h, since, 590);
             Assert.Equal("healthy", h.Service.Health().Health);
-            fake.Add(3); h.EmitAdd(3);
-            for (int i = 0; i < 65; i++) { clock.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(5); }
-            await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            clock.Advance(TimeSpan.FromSeconds(600 - clock.GetElapsedTime(since).TotalSeconds));
             Assert.Equal("not", h.Service.Health().Health);
-            Assert.Equal(cause, h.Service.Snapshot.ErrorCode);
-            await Pump(clock, () => h.Posts.Count(p => p.Route == "heartbeat") >= 2);
+            await AdvanceTo(clock, h, since, 720);
             using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
             Assert.True(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
             Assert.Equal(cause, beat.RootElement.GetProperty("errorCode").GetString());
             fake.Failure = null;
-            await Pump(clock, () => h.Service.Health().Health == "healthy" && h.Service.Snapshot.ErrorCode == "none" && SentEvents(h).Count() >= 2);
+            await Pump(clock, () => h.Service.Health().Health == "healthy" && h.Service.Snapshot.ErrorCode == "none" && SentEvents(h).Any());
+            var alert = Assert.Single(SentEvents(h));
+            Assert.Equal(Id(2), alert.GetProperty("id").GetString());
+            Assert.Equal("live", alert.GetProperty("origin").GetString());
+            Assert.False(alert.TryGetProperty("quiet", out _));
         }
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
