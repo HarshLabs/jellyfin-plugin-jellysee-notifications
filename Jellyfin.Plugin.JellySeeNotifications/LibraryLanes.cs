@@ -44,6 +44,7 @@ internal sealed class LibraryLane : IDisposable
         internal readonly long Started = started;
         internal readonly TimeSpan Deadline = deadline;
         internal long Finished;
+        internal bool Offered;
         internal int TimedOut;
         internal readonly TaskCompletionSource<object?> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -63,6 +64,18 @@ internal sealed class LibraryLane : IDisposable
     // but its eventual result cannot be adopted by a new request for this key.
     internal void Forget(string key) => requests.Remove(key);
     internal void ForgetAll() => requests.Clear();
+    // A slow slice can outlive the sample window. Give each finished read
+    // a chance to be collected after a successful roster lookup before aging it out.
+    internal void ReleaseUnclaimed()
+    {
+        foreach (var (key, request) in requests)
+        {
+            if (!request.Result.Task.IsCompleted) continue;
+            if (request.Offered && clock.GetElapsedTime(request.Finished) >= TimeSpan.FromSeconds(20))
+                requests.Remove(key);
+            else request.Offered = true;
+        }
+    }
     internal void ForgetOther(string prefix, string keep)
     {
         foreach (string key in requests.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal) && k != keep).ToArray()) requests.Remove(key);
@@ -74,9 +87,14 @@ internal sealed class LibraryLane : IDisposable
         if (!requests.TryGetValue(key, out var r))
         {
             if (Stuck) throw new LibraryCallException();
-            // Completed results still belong to their waiting callers. Backpressure preserves
-            // them until consumption or explicit cancellation, even across large callback bursts.
-            if (requests.Count >= 64) throw new LibraryPendingException();
+            // Only the physical queue applies backpressure. Retain results across
+            // slices for pending notices, outbox entries and the signal drain.
+            // At the memory bound recycle a finished result, never a running call.
+            if (requests.Count >= 3 * State.Capacity)
+            {
+                var oldest = requests.Where(pair => pair.Value.Result.Task.IsCompleted).MinBy(pair => pair.Value.Finished);
+                requests.Remove(oldest.Key);
+            }
             r = new(clock.GetTimestamp(), deadline ?? TimeSpan.FromSeconds(15));
             var request = r;
             if (!queue.TryAdd(() =>
@@ -131,7 +149,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     internal readonly LibraryLane Live;
     // Only the processing loop accesses these bounded, short-lived immutable results.
     private readonly Dictionary<string, (long At, ItemSnapshot? Item)> items = new(StringComparer.Ordinal);
-    private (long At, string[] Values)? users;
+    private (long At, long? Slice, string[] Values)? users;
     private readonly Dictionary<string, (long At, long EvaluatedAt, string[] Audience)> audiences = new(StringComparer.Ordinal);
     internal LibraryLanes(IJellyfinCompat compat, string key, TimeProvider clock, ITaskManager? tasks = null)
     {
@@ -161,14 +179,19 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         Live.Forget("users");
         Live.ForgetOther("audience:", "");
     }
-    internal string[] Users()
+    internal string[] Users() => Users(null);
+    internal string[] Users(long? slice)
     {
         CheckRoster();
-        if (users is { } cached && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20)) return cached.Values;
+        // An asynchronous result belongs to the slice that collects it. Its
+        // original timestamp limits reuse across subsequent slices.
+        if (users is { } cached && (slice.HasValue && slice == cached.Slice ||
+            clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20))) return cached.Values;
         var sample = Live.Poll("users", () => (Values: compat.Users(key).ToArray(), At: adapter?.SampleTime ?? clock.GetTimestamp()));
-        if (clock.GetElapsedTime(sample.At) >= TimeSpan.FromSeconds(20) || adapter != null && userGeneration != adapter.Generation)
+        if (adapter != null && userGeneration != adapter.Generation)
             throw new LibraryPendingException();
-        users = (sample.At, sample.Values);
+        Live.ReleaseUnclaimed();
+        users = (sample.At, slice, sample.Values);
         return sample.Values;
     }
     internal Task<AdminSnapshot> Admins(CancellationToken ct) => Live.CallAsync(() =>

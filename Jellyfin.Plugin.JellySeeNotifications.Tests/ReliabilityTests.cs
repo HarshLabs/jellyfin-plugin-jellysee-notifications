@@ -613,7 +613,41 @@ public sealed class ReliabilityTests
         await Poll(() => lane.Poll("first", () => 1));
     }
 
-    [Fact] public async Task AFullRequestTableBackpressuresNewCallersWithoutEvictingCompletedResults()
+    [Fact] public async Task FinishedTargetedReadsCannotBlockRosterOrUnrelatedLookups()
+    {
+        using var temp = new TempDirectory(); using var journal = new Journal(temp.Path);
+        var clock = new Clock(); using var release = new ManualResetEventSlim();
+        var fake = new CompatFake { BlockOp = "describe", Block = release };
+        using var lanes = new LibraryLanes(fake, "key", clock);
+        var engine = new Engine(journal, lanes, "key");
+        await Poll(() => lanes.Users());
+        clock.Advance(TimeSpan.FromSeconds(19));
+        try
+        {
+            for (int i = 1; i <= 64; i++)
+            {
+                release.Reset(); fake.Add(i);
+                engine.QueueAdd(Id(i), "Movie", Id(1000 + i), 1000, Setup);
+                engine.AdvanceAdds(1000, Assert.Fail, Id(i));
+                await Until(() => fake.Entered == i);
+                release.Set();
+                await lanes.Admins(default); // FIFO barrier, leave the read uncollected
+            }
+            Assert.Equal(64, lanes.Live.Count);
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await Poll(() => lanes.Users());
+            fake.Add(65);
+            await Poll(() => lanes.Read(Id(65), 1002, 1002));
+            await Poll(() => lanes.Audience(Id(65), [], 1002));
+            Assert.Equal(64, lanes.Live.Count);
+            clock.Advance(TimeSpan.FromSeconds(21));
+            await Poll(() => lanes.Users());
+            Assert.Equal(0, lanes.Live.Count);
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact] public async Task NewLookupsPreserveCompletedResultsAcrossSlices()
     {
         using var lane = new LibraryLane("retention fixture", new Clock()); using var release = new ManualResetEventSlim(); int calls = 0;
         try
@@ -624,9 +658,9 @@ public sealed class ReliabilityTests
                 Assert.Throws<LibraryPendingException>(() => lane.Poll("request-" + value, () => { release.Wait(); Interlocked.Increment(ref calls); return value; }));
                 release.Set(); await Until(() => Volatile.Read(ref calls) == value + 1);
             }
-            Assert.Throws<LibraryPendingException>(() => lane.Poll("newcomer", () => { Interlocked.Increment(ref calls); return -1; }));
+            await Poll(() => Assert.Equal(-1, lane.Poll("newcomer", () => { Interlocked.Increment(ref calls); return -1; })));
             Assert.Equal(0, lane.Poll<int>("request-0", () => throw new InvalidOperationException("Must consume the original result")));
-            Assert.Equal(64, calls); Assert.Equal(63, lane.Count);
+            Assert.Equal(65, calls); Assert.Equal(63, lane.Count);
             lane.ForgetAll(); Assert.Equal(0, lane.Count);
         }
         finally { release.Set(); }
