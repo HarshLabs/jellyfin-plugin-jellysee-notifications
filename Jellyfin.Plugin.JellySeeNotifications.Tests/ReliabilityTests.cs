@@ -778,7 +778,7 @@ public sealed class ReliabilityTests
         finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public async Task StuckLiveLaneRetainsVerifiedAdminsOnlyForThirtyMinutes()
+    [Fact] public async Task StuckLiveLaneRetainsAdminsThroughWarningButNotBeyondOneHour()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
         Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds());
@@ -791,7 +791,7 @@ public sealed class ReliabilityTests
             long verified = h.Service.Snapshot.AdminStamp;
             fake.Block = release; fake.BlockedId = Id(1); fake.BlockOp = "get"; h.EmitUpdate(1);
             await Pump(clock, () => fake.Entered != 0);
-            for (int i = 1; i <= 3; i++)
+            for (int i = 1; i <= 6; i++)
             {
                 int seen = h.Posts.Count(p => p.Route == "heartbeat");
                 clock.Advance(TimeSpan.FromMinutes(11));
@@ -799,7 +799,8 @@ public sealed class ReliabilityTests
                 using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
                 Assert.True(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
                 var hashes = beat.RootElement.GetProperty("adminUserHashes").EnumerateArray();
-                if (i < 3) Assert.Equal(UserHash, Assert.Single(hashes).GetString()); else Assert.Empty(hashes);
+                // The fourth heartbeat is 33 minutes after the first unhealthy one.
+                if (i <= 5) Assert.Equal(UserHash, Assert.Single(hashes).GetString()); else Assert.Empty(hashes);
                 Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
             }
         }

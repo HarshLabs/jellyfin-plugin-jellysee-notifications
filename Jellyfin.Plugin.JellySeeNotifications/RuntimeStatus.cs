@@ -179,6 +179,9 @@ internal sealed class DiagnosticsRing : IDisposable
 
 public static class Heartbeat
 {
+    // Cover the last verification interval, stall detection, the relay's 30-minute wait and one more heartbeat.
+    private const int AdminRetentionSeconds = 3600;
+
     public static byte[] Encode(string server, State state, long now, string error, bool tooManyUsers, long bytes)
     {
         var clock = TimeProvider.System;
@@ -209,7 +212,7 @@ public static class Heartbeat
             indexFull = s.IndexFull, tooManyUsers = s.TooManyUsers, indexCount = s.IndexCount, stateBytes = s.StateBytes,
             baselineLibrariesRemaining = s.BaselineLibrariesRemaining, leaseSeconds = 1200, progressAge = Age(clock, s.ProgressStamp), bootId = s.BootId,
             storageUnavailable = s.StorageUnavailable, requiredCallStuck = RequiredCallStuck(s, clock, stuck), restartRequired = s.RestartRequired, uncoveredAge = Age(clock, s.UncoveredStamp),
-            adminUserHashes = Age(clock, s.AdminStamp) <= 1800 ? s.AdminUserHashes : [],
+            adminUserHashes = Age(clock, s.AdminStamp) <= AdminRetentionSeconds ? s.AdminUserHashes : [],
             bindings = (bindings ?? []).Take(64).Select(b => new { registration = b.Registration, profile = b.Profile, userHash = b.UserHash })
         });
     }
