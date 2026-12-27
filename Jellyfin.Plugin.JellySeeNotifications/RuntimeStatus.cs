@@ -58,13 +58,13 @@ internal sealed class RelayHealth(TimeProvider clock)
             {
                 setup = hash; failures.Clear(); rejections = 0; repeatedFailure = false; lastSuccess = firstFailure = null;
             }
-            rejections = result.ErrorCode == "unauthorized" ? Math.Min(2, rejections + 1) : 0;
             if (result.Success)
             {
-                lastSuccess = clock.GetTimestamp(); firstFailure = null; repeatedFailure = false;
+                rejections = 0; lastSuccess = clock.GetTimestamp(); firstFailure = null; repeatedFailure = false;
                 failures.Remove(route);
                 return false;
             }
+            if (rejections < 2) rejections = result.ErrorCode == "unauthorized" ? rejections + 1 : 0;
             repeatedFailure = firstFailure.HasValue;
             firstFailure ??= clock.GetTimestamp();
             bool changed = failures.GetValueOrDefault(route) != result.ErrorCode;

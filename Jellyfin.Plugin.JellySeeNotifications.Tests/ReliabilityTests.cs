@@ -837,6 +837,40 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Theory] [InlineData(1)] [InlineData(2)]
+    public async Task NetworkFailurePreservesOnlyConfirmedCredentialRejections(int rejections)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        bool repaired = false;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
+            send: (request, _) => repaired ? Task.FromResult(ApprovalResponse(request)) :
+                request.RequestUri!.Segments[^1] == "heartbeat" ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)) :
+                throw new HttpRequestException());
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "unauthorized");
+            if (rejections == 2)
+            {
+                clock.Advance(TimeSpan.FromMinutes(10));
+                await Pump(clock, () => h.Service.Snapshot.RelayFailed && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            }
+            var bind = h.Service.Bind(Id(100), "profile", UserHash, default);
+            await Pump(clock, () => bind.IsCompleted);
+            Assert.False(await bind);
+            Assert.Equal("bindings", h.Posts.Last().Route);
+            Assert.Equal(rejections == 2 ? "not" : "healthy", h.Service.Health().Health);
+
+            repaired = true;
+            clock.Advance(TimeSpan.FromSeconds(3));
+            var retry = h.Service.Bind(Id(100), "profile", UserHash, default);
+            await Pump(clock, () => retry.IsCompleted);
+            Assert.True(await retry);
+            Assert.Equal("healthy", h.Service.Health().Health);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task SingleMissedHeartbeatKeepsHealthUntilAnotherExchangeFails()
     {
         using var temp = new TempDirectory(); var clock = new Clock();
