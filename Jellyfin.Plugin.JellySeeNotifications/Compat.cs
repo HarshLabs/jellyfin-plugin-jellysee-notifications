@@ -58,10 +58,31 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     }
     public bool Ready(BaseItem item, long queuedAt, long now) => Rules.Ready(TitleType(item)!, item.ProviderIds.Count > 0, item.DateLastRefreshed != default, queuedAt, now);
     public string? Series(BaseItem item) => item is Episode e && e.SeriesId != Guid.Empty ? e.SeriesId.ToString("N") : null;
+    // Only the live worker touches the server objects. The event thread just
+    // advances the generation, including when an update races the query.
+    private TimeProvider? clock;
+    private long generation;
+    private (long Generation, long At, User[] Users)? roster;
+    internal long Generation => Interlocked.Read(ref generation);
+    internal long SampleTime => roster!.Value.At;
+    internal void StartRoster(TimeProvider time)
+    {
+        clock = time;
+        users.OnUserUpdated += UserUpdated;
+    }
+    internal void StopRoster() => users.OnUserUpdated -= UserUpdated;
+    private void UserUpdated(object? sender, EventArgs args) => ResetRoster();
+    internal void ResetRoster() => Interlocked.Increment(ref generation);
     private User[] BoundedUsers()
     {
+        long version = Generation;
+        if (clock != null && roster is { } sample && sample.Generation == version &&
+            clock.GetElapsedTime(sample.At) < TimeSpan.FromSeconds(20)) return sample.Users;
+        long at = clock?.GetTimestamp() ?? 0;
         var result = Enumerate.Value(users).Take(Wire.MaxUsers + 1).ToArray();
         if (result.Length > Wire.MaxUsers) throw new TooManyUsersException();
+        if (version != Generation) throw new LibraryPendingException();
+        if (clock != null) roster = (version, at, result);
         return result;
     }
     public string[] Users(string serverKey) => BoundedUsers().Select(u => Identity.UserHash(serverKey, u.Id)).Order(StringComparer.Ordinal).ToArray();

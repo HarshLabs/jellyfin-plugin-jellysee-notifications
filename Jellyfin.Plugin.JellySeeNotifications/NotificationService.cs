@@ -245,9 +245,10 @@ public sealed class NotificationService : BackgroundService
                     lastAttempt = Mono; lastState = state;
                     try
                     {
-                        var hashes = await lanes.Admins(ct);
+                        var sample = await lanes.Admins(ct);
+                        var hashes = sample.Hashes;
                         bool overflow = hashes.Length > 64;
-                        Volatile.Write(ref admins, new(overflow ? [] : hashes, Mono, overflow, overflow ? "tooManyUsers" : "none"));
+                        Volatile.Write(ref admins, new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none"));
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }

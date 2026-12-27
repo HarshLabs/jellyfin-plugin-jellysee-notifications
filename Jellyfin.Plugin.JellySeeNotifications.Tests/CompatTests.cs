@@ -26,6 +26,45 @@ public class Stub : DispatchProxy
 public sealed class CompatTests
 {
     private static IUserManager Users(IEnumerable<User>? users = null) => Stub.Create<IUserManager>((m, _) => m.Name is "GetUsers" or "get_Users" ? users ?? [] : throw new NotSupportedException(m.Name));
+    [Fact] public async Task LiveRosterIsSharedUntilUserUpdateOrExpiry()
+    {
+        var clock = new ReliabilityTests.Clock();
+        int calls = 0;
+        Delegate? updated = null;
+        var user = new User("fixture", "auth", "reset") { Id = Guid.NewGuid() };
+        var manager = Stub.Create<IUserManager>((method, args) =>
+        {
+            if (method.Name == "add_OnUserUpdated") { updated = (Delegate)args![0]!; return null; }
+            if (method.Name == "remove_OnUserUpdated") { updated = null; return null; }
+            Interlocked.Increment(ref calls);
+            return new[] { user };
+        });
+        var library = Stub.Create<ILibraryManager>((_, _) => new VisibleFolder { Visible = true });
+        var compat = new JellyfinCompat(library, manager, null!);
+        using (var lanes = new LibraryLanes(compat, "key", clock))
+        {
+            static async Task<string[]> Read(Func<string[]> query)
+            {
+                for (int i = 0; ; i++)
+                    try { return query(); }
+                    catch (LibraryPendingException) when (i < 100) { await Task.Delay(2); }
+            }
+            Assert.Single(await Read(lanes.Users));
+            for (int i = 1; i <= 20; i++)
+                Assert.Single(await Read(() => lanes.Audience(null, [Id(i)], 1000)));
+            await lanes.Admins(default);
+            Assert.Equal(1, calls);
+            user.SetPermission(PermissionKind.IsDisabled, true);
+            updated!.DynamicInvoke(manager, null);
+            Assert.Empty(await Read(() => lanes.Audience(null, [Id(1)], 1001)));
+            Assert.Single(await Read(lanes.Users));
+            Assert.Equal(2, calls);
+            clock.Advance(TimeSpan.FromSeconds(21));
+            Assert.Single(await Read(lanes.Users));
+            Assert.Equal(3, calls);
+        }
+        Assert.Null(updated);
+    }
     [Fact] public void IdQueryUsesPhysicalRootsUnpagedAcrossDeepTenThousandItemLibrary()
     {
         var folder = new CollectionFolder { Id = Guid.ParseExact(Id(8), "N"), PhysicalFolderIds = [Guid.ParseExact(Id(9), "N")] };
