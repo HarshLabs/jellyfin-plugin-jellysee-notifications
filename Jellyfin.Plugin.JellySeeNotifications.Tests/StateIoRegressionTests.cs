@@ -38,12 +38,14 @@ public sealed class StateIoRegressionTests
     public async Task FifoConstructorTimesOutAndNeverRetries(string name)
     {
         using var temp = new TempDirectory(); using var fifo = new Fifo(Path.Combine(temp.Path, name));
-        var timer = Stopwatch.StartNew();
+        // Measure in the same whole-millisecond ticks as WaitAsync. A finer
+        // stopwatch can see a fraction of a millisecond less across tick boundaries.
+        long started = Environment.TickCount64;
         // Outer deadline also bounds a regression that accidentally restores a synchronous open.
         var failure = await Assert.ThrowsAsync<StatePersistenceException>(() => Task.Run(() =>
             new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, IoTimeout)).WaitAsync(TimeSpan.FromSeconds(3)));
         Assert.IsType<TimeoutException>(failure.InnerException);
-        Assert.InRange(timer.Elapsed, IoTimeout, TimeSpan.FromSeconds(3));
+        Assert.InRange(TimeSpan.FromMilliseconds(Environment.TickCount64 - started), IoTimeout, TimeSpan.FromSeconds(3));
         Assert.Single(Directory.EnumerateFileSystemEntries(temp.Path));
     }
 
