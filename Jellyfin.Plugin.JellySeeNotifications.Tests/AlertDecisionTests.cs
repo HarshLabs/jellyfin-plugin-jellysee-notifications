@@ -92,6 +92,31 @@ public sealed partial class ReliabilityTests
         Assert.Equal("outbox", j.State.Notices[Id(101)].Stage);
     }
 
+    [Fact] public async Task RefreshCompletionReleasesHeldRemovalWithoutAnotherReadinessTick()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds());
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] }; fake.Add(1);
+        bool running = false; Action? finish = null;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            tasks: RefreshTasks(() => running, callback => finish = callback));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            running = true;
+            Assert.True(fake.Items.TryRemove(Id(1), out var removed)); h.EmitRemove(removed);
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 0);
+            clock.Advance(TimeSpan.FromSeconds(610));
+            await Tick(clock, 6);
+            Assert.Empty(SentEvents(h));
+            running = false; finish!();
+            await Tick(clock, 12);
+            Assert.Equal("rm", Assert.Single(SentEvents(h)).GetProperty("op").GetString());
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
     [Fact] public async Task ReadyTailGetsTimeAcrossShortReadinessSlices()
     {
         using var temp = new TempDirectory(); using var j = new Journal(temp.Path);

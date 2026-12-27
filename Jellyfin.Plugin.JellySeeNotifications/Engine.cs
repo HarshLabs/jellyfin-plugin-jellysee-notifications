@@ -376,6 +376,7 @@ public sealed class Engine
         var readdHolds = Rules.PendingReadds(State.Notices.Values, State.Index);
         bool AwaitingReadd(Notice removal) => Rules.AwaitingReadd(removal, readdHolds);
         var pending = State.Notices.Values.Where(n => n.Stage == "pendingRemove" && !AwaitingReadd(n)).OrderBy(n => n.QueuedAt).ToArray();
+        if (pending.Length == 0) return;
         var active = State.Notices.Values.Where(n => n.Op == "add").ToLookup(n => (n.Id, n.SetupHash));
         var replacements = State.Additions.Values.Where(a => !active.Contains((a.Id, a.SetupHash)))
             .Concat(active.SelectMany(g => g.Where(n => !n.Quiet || n.Folded)

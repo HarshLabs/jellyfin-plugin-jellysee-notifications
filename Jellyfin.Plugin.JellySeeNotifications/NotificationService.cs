@@ -138,11 +138,13 @@ public sealed class NotificationService : BackgroundService
                 if (baseline.Wait == BaselineWait.FirstRefresh) baseline.Wait = BaselineWait.Running;
             }
     }
+    private bool refreshEnded;
     private void RefreshEnded(object? sender, TaskCompletionEventArgs args)
     {
         if (args.Task.ScheduledTask.Key != "RefreshLibrary") return;
         lock (coverageGate)
         {
+            refreshEnded = true;
             foreach (var (id, baseline) in baselines)
             {
                 if (baseline.SawStart && args.Result.Status == TaskCompletionStatus.Completed) baseline.Refreshed = true;
@@ -614,6 +616,7 @@ public sealed class NotificationService : BackgroundService
             {
                 lock (coverageGate)
                 {
+                    if (refreshEnded) { readyRequested = true; refreshEnded = false; }
                     if (inventoryChanged) inventoryAt = null;
                     foreach (string id in dirtyLibraries) reconciliation.Request(id);
                     dirtyLibraries.Clear();
