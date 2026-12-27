@@ -2731,7 +2731,9 @@ public sealed partial class ReliabilityTests
     internal static async Task Poll(Action action) => await Until(() => { try { action(); return true; } catch (LibraryPendingException) { return false; } });
     internal static async Task Pump(Clock clock, Func<bool> predicate)
     {
-        var until = DateTime.UtcNow.AddSeconds(10);
+        // Only bounds a real hang. Hundreds of reads at about ten milliseconds a
+        // step already take four seconds on a fast machine.
+        var until = DateTime.UtcNow.AddSeconds(60);
         while (!predicate()) { if (DateTime.UtcNow > until) throw new TimeoutException("Fixture did not progress"); clock.Advance(TimeSpan.FromSeconds(1)); await Task.Delay(5); }
     }
     internal sealed class Clock : TimeProvider
