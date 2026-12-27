@@ -8,6 +8,8 @@ namespace Jellyfin.Plugin.JellySeeNotifications;
 
 internal sealed record RuntimeSnapshot
 {
+    internal long? RequiredFailureStamp { get; init; }
+    internal long? OldestAdditionStamp { get; init; }
     internal bool RelayFailed { get; init; }
     public string ErrorCode { get; init; } = "stateUnavailable";
     public string SetupHash { get; init; } = "";
@@ -181,7 +183,16 @@ public static class Heartbeat
         return Encode(server, new RuntimeSnapshot { ErrorCode = error, StorageUnavailable = error == "stateUnavailable", ProgressStamp = clock.GetTimestamp(), OutboxDepth = state.Notices.Values.Count(n => n.Stage == "outbox"), Dropped = state.Health.Dropped - state.Health.ReportedDropped, DroppedTotal = state.Health.Dropped, LastAckAt = state.Health.LastAckAt, IndexFull = state.Health.IndexFull, TooManyUsers = tooManyUsers, IndexCount = state.Index.Count, StateBytes = bytes, BaselineLibrariesRemaining = state.Libraries.Values.Count(l => !l.BaselineComplete) }, clock, false);
     }
     internal static long Age(TimeProvider clock, long? stamp) => stamp is null ? 0 : Math.Clamp((long)clock.GetElapsedTime(stamp.Value).TotalSeconds, 0, 86400);
-    internal static bool Healthy(RuntimeSnapshot s, TimeProvider clock, bool stuck) => !s.RelayFailed && !s.RestartRequired && !s.StorageUnavailable && !stuck && s.ErrorCode is not ("requiredCallTimeout" or "libraryStalled" or "jellyfinStalled" or "stateUnavailable" or "restartRequired") && Age(clock, s.ProgressStamp) <= 300 && Age(clock, s.OldestReadyStamp) <= 600 && !s.IndexFull && !s.TooManyUsers && Age(clock, s.UncoveredStamp) <= 1800;
+    private static bool RequiredCallStuck(RuntimeSnapshot s, TimeProvider clock, bool stuck) =>
+        stuck || Age(clock, s.RequiredFailureStamp) >= 300 ||
+        s.ErrorCode is "requiredCallTimeout" or "libraryStalled" or "jellyfinStalled";
+
+    internal static bool Healthy(RuntimeSnapshot s, TimeProvider clock, bool stuck) =>
+        !s.RestartRequired && !s.StorageUnavailable && s.ErrorCode is not ("stateUnavailable" or "restartRequired") &&
+        !RequiredCallStuck(s, clock, stuck) && !s.RelayFailed && !s.IndexFull && !s.TooManyUsers &&
+        Age(clock, s.ProgressStamp) <= 300 && Age(clock, s.OldestReadyStamp) <= 600 &&
+        Age(clock, s.OldestAdditionStamp) <= 1200 && Age(clock, s.UncoveredStamp) <= 1800;
+
     internal static byte[] Encode(string server, RuntimeSnapshot s, TimeProvider clock, bool stuck, IEnumerable<Binding>? bindings = null)
     {
         if (!CauseCodes.Allowed.Contains(s.ErrorCode)) throw new InvalidDataException("Invalid health code");
@@ -195,7 +206,7 @@ public static class Heartbeat
             errorCode = s.RestartRequired ? "restartRequired" : s.TooManyUsers ? "tooManyUsers" : s.IndexFull ? "indexFull" : s.ErrorCode,
             indexFull = s.IndexFull, tooManyUsers = s.TooManyUsers, indexCount = s.IndexCount, stateBytes = s.StateBytes,
             baselineLibrariesRemaining = s.BaselineLibrariesRemaining, leaseSeconds = 1200, progressAge = Age(clock, s.ProgressStamp), bootId = s.BootId,
-            storageUnavailable = s.StorageUnavailable, requiredCallStuck = stuck || s.ErrorCode is "requiredCallTimeout" or "libraryStalled" or "jellyfinStalled", restartRequired = s.RestartRequired, uncoveredAge = Age(clock, s.UncoveredStamp),
+            storageUnavailable = s.StorageUnavailable, requiredCallStuck = RequiredCallStuck(s, clock, stuck), restartRequired = s.RestartRequired, uncoveredAge = Age(clock, s.UncoveredStamp),
             adminUserHashes = Age(clock, s.AdminStamp) <= 1800 ? s.AdminUserHashes : [],
             bindings = (bindings ?? []).Take(64).Select(b => new { registration = b.Registration, profile = b.Profile, userHash = b.UserHash })
         });

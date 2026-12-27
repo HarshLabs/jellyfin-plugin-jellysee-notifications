@@ -860,6 +860,60 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Theory] [InlineData("roster")] [InlineData("metadata")] [InlineData("audience")]
+    public async Task RequiredWorkFailureSurvivesUnrelatedSuccessUntilRepair(string failure)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds(), binding: true);
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] }; fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Posts.Any(p => p.Route == "heartbeat"));
+            fake.Failure = failure;
+            for (int i = 0; i < 35; i++) { clock.Advance(TimeSpan.FromSeconds(1)); await Task.Delay(5); }
+            fake.Add(2); h.EmitAdd(2);
+            string cause = failure == "roster" ? "adapterUnavailable" : "itemEvaluationFailed";
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == cause);
+            Assert.Equal("healthy", h.Service.Health().Health);
+            fake.Add(3); h.EmitAdd(3);
+            for (int i = 0; i < 65; i++) { clock.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(5); }
+            await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.Equal(cause, h.Service.Snapshot.ErrorCode);
+            await Pump(clock, () => h.Posts.Count(p => p.Route == "heartbeat") >= 2);
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.True(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+            Assert.Equal(cause, beat.RootElement.GetProperty("errorCode").GetString());
+            fake.Failure = null;
+            await Pump(clock, () => h.Service.Health().Health == "healthy" && h.Service.Snapshot.ErrorCode == "none" && SentEvents(h).Count() >= 2);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Fact] public async Task PendingAdditionHasFiveMinutesGraceAfterFallback()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], ReadyValue = false, AudienceAllowed = false };
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.Add(2); h.EmitAdd(2);
+            await Pump(clock, () => fake.Reads.Contains(Id(2)));
+            for (int i = 0; i < 117; i++) { clock.Advance(TimeSpan.FromSeconds(10)); await Task.Delay(8); }
+            await Pump(clock, () => fake.AudienceCalls > 0 && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            Assert.Equal("healthy", h.Service.Health().Health);
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+            Assert.Equal("not", h.Service.Health().Health);
+            Assert.Equal(0, h.Service.Snapshot.OutboxDepth);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task IndependentHeartbeatKeepsLeaseAndLastKnownCountersWhileWorkerCannotProgress()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var blocked = new ManualResetEventSlim(); int opens = 0;
@@ -2050,6 +2104,7 @@ public sealed class ReliabilityTests
     {
         internal readonly ConcurrentDictionary<string, BaseItem> Items = [];
         internal Library[] Libraries = [];
+        internal volatile string? Failure;
         internal bool FailInventory;
         internal string[] DescribeFolders = [Id(8)];
         internal IReadOnlyList<Guid>? CensusIds;
@@ -2058,7 +2113,7 @@ public sealed class ReliabilityTests
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
         private void Wait(string op) { if (BlockOp != op) return; Interlocked.Increment(ref Entered); ThreadId = Environment.CurrentManagedThreadId; Block!.Wait(); }
         internal void Add(int id) => Items[Id(id)] = new Movie { Id = Guid.ParseExact(Id(id), "N"), Path = Path.Combine(Path.GetTempPath(), "jellysee-fixture-library", id + ".mkv") };
-        public BaseItem? Get(string id) { var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
+        public BaseItem? Get(string id) { if (Failure == "metadata" && id == Id(2)) throw new IOException(); var item = Items.GetValueOrDefault(id); if (BlockedId == id && BlockOp == "get") { Wait("get"); Interlocked.Increment(ref Returned); } return item; }
         public string? TitleType(BaseItem item) => "Movie";
         public bool IsTitle(BaseItem item) => true;
         public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, null, seq, life); }
@@ -2068,10 +2123,10 @@ public sealed class ReliabilityTests
         internal readonly ConcurrentBag<string> Reads = [];
         public bool Ready(BaseItem item, long queuedAt, long now) { Reads.Add(item.Id.ToString("N")); return ReadyValue; }
         public string? Series(BaseItem item) => null;
-        public string[] Users(string serverKey) => [UserHash];
+        public string[] Users(string serverKey) => Failure == "roster" ? throw new MissingMethodException() : [UserHash];
         internal bool AudienceAllowed = true;
         internal int AudienceCalls;
-        public string[] Audience(BaseItem? item, string[] folders, string serverKey) { Interlocked.Increment(ref AudienceCalls); return AudienceAllowed ? [UserHash] : []; }
+        public string[] Audience(BaseItem? item, string[] folders, string serverKey) { if (Failure == "audience" && item?.Id.ToString("N") == Id(2)) throw new IOException(); Interlocked.Increment(ref AudienceCalls); return AudienceAllowed ? [UserHash] : []; }
         public Library[] Inventory() => FailInventory ? throw new IOException("private-library-path") : Libraries;
         public InventoryView ReadInventory() => new(Inventory(), Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))]);
         public IReadOnlyList<Guid> Ids(string libraryId) { if (BlockedLibrary is null || BlockedLibrary == libraryId) Wait("ids"); return CensusIds ?? Items.Values.Select(i => i.Id).ToArray(); }

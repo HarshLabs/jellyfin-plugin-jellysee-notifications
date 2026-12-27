@@ -10,7 +10,7 @@ public sealed class Engine
     private readonly INotificationLibrary source;
     private readonly string serverKey;
     public Engine(Journal journal, IJellyfinCompat compat, string serverKey) : this(journal, new DirectLibrary(compat, serverKey), serverKey) { }
-    internal Engine(Journal journal, INotificationLibrary source, string serverKey) { this.journal = journal; this.source = source; this.serverKey = serverKey; }
+    internal Engine(Journal journal, INotificationLibrary source, string serverKey, TimeProvider? clock = null) { this.clock = clock ?? TimeProvider.System; this.journal = journal; this.source = source; this.serverKey = serverKey; }
     internal Func<bool> BudgetAvailable { get; set; } = () => true;
     internal bool WorkPending { get; private set; }
     internal void ResetPendingWork() => WorkPending = false;
@@ -23,6 +23,34 @@ public sealed class Engine
         internal readonly Dictionary<string, long> Proofs = new(StringComparer.Ordinal);
     }
     public State State => journal.State;
+    // A successful read of another item (or metadata for a failed audience)
+    // is not evidence that this required evaluation has recovered.
+    private readonly TimeProvider clock;
+    private readonly Dictionary<(string EventId, bool Audience), long> failedEvaluations = [];
+    internal long? EvaluationFailure
+    {
+        get
+        {
+            foreach (var key in failedEvaluations.Keys)
+                if (!State.Notices.ContainsKey(key.EventId)) failedEvaluations.Remove(key);
+            return failedEvaluations.Count == 0 ? null : failedEvaluations.Values.Min();
+        }
+    }
+    private T Evaluate<T>(Notice notice, bool audience, Func<T> read)
+    {
+        var key = (notice.EventId, audience);
+        try
+        {
+            T result = read();
+            failedEvaluations.Remove(key);
+            return result;
+        }
+        catch (Exception ex) when (ex is not (LibraryPendingException or TooManyUsersException or OperationCanceledException or OutOfMemoryException or StatePersistenceException))
+        {
+            failedEvaluations.TryAdd(key, clock.GetTimestamp());
+            throw;
+        }
+    }
     private void CancelNotice(string eventId)
     {
         if (!State.Notices.TryGetValue(eventId, out var n)) return;
@@ -193,7 +221,7 @@ public sealed class Engine
             if (!BudgetAvailable()) { WorkPending = true; break; }
             try
             {
-                var item = source.Read(n.Id!, n.FirstSeenAt, now);
+                var item = Evaluate(n, false, () => source.Read(n.Id!, n.FirstSeenAt, now));
                 if (item is null) { Retire(n.EventId); continue; }
                 // Fingerprint a discovered replacement before readiness can delay it.
                 var description = item.Title;
@@ -248,7 +276,7 @@ public sealed class Engine
                         if (departed.Length == 0) Retire(held.EventId);
                         else Put(held with { Folders = departed, Quiet = true });
                     }
-                var audience = source.Audience(n.Id, description.Folders, now);
+                var audience = Evaluate(n, true, () => source.Audience(n.Id, description.Folders, now));
                 if (audience.Length == 0)
                 {
                     if (Rules.AudienceExpired(n, now)) Drop(n.EventId);
@@ -291,7 +319,7 @@ public sealed class Engine
             if (now < window[^1].QueuedAt + 600 || !Rules.Bulk(window, folder)) continue;
             try
             {
-                var audience = source.Audience(null, [folder], now);
+                var audience = Evaluate(window[0], true, () => source.Audience(null, [folder], now));
                 if (audience.Length == 0 && now - start < 1800) continue;
                 Notice bulk = new()
                 {
@@ -319,7 +347,7 @@ public sealed class Engine
             })) continue;
             try
             {
-                var audience = source.Audience(null, n.Folders, now);
+                var audience = Evaluate(n, true, () => source.Audience(null, n.Folders, now));
                 if (audience.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId); continue; }
                 Put(n with { Stage = "outbox", ReadyAt = now, Audience = audience, At = source.AudienceEvaluatedAt(null, n.Folders, now) });
             }
@@ -364,9 +392,9 @@ public sealed class Engine
         if (!Rules.Audible(n, now)) n = n with { Quiet = true };
         if (!Rules.Stale(n.At, now)) return n;
         if (n.Op == "rmlibrary") { var freshLibrary = n with { At = now }; Put(freshLibrary); return freshLibrary; }
-        var item = n.Op == "add" ? source.Read(n.Id!, n.FirstSeenAt, now) : null;
+        var item = n.Op == "add" ? Evaluate(n, false, () => source.Read(n.Id!, n.FirstSeenAt, now)) : null;
         if (n.Op == "add" && item is null) { Drop(n.EventId); return null; }
-        string[] audienceNow = source.Audience(n.Op == "add" ? n.Id : null, n.Folders, now);
+        string[] audienceNow = Evaluate(n, true, () => source.Audience(n.Op == "add" ? n.Id : null, n.Folders, now));
         if (audienceNow.Length == 0) { if (Rules.AudienceExpired(n, now)) Drop(n.EventId); return null; }
         var fresh = n with { At = source.AudienceEvaluatedAt(n.Op == "add" ? n.Id : null, n.Folders, now), Audience = audienceNow }; Put(fresh); return fresh;
     }
