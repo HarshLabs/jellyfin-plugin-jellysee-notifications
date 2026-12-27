@@ -200,10 +200,11 @@ public sealed partial class ReliabilityTests
         try
         {
             await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            await Tick(clock, 3);
             fake.Reads.Clear(); fake.Digest = "aaaaaaaaaaaaaaaa";
             clock.Advance(TimeSpan.FromHours(12)); await Tick(clock, 45);
             Assert.Equal(12, fake.Reads.Count);
-            fake.BlockOp = "get"; fake.BlockedId = Id(13); fake.Block = release;
+            fake.BlockOp = "get"; fake.BlockedId = Id(1); fake.Block = release;
             clock.Advance(TimeSpan.FromHours(1)); await Pump(clock, () => fake.Entered != 0);
             fake.Digest = null; fake.Add(25); h.EmitAdd(25);
             await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "add"));
@@ -359,6 +360,28 @@ public sealed partial class ReliabilityTests
         finally { release.Set(); await h.Service.StopAsync(default); }
         using var restored = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
         Assert.Equal("recovery", Assert.Single(restored.State.Notices.Values, n => n.Id == Id(2)).Origin);
+    }
+
+    [Fact] public async Task StuckDailyAuditCannotWithdrawLiveCoverage()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0) with { BaselineComplete = false }] };
+        fake.Add(1); fake.Add(2);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 2 && h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.BlockOp = "get"; fake.BlockedId = Id(2); fake.Block = release;
+            clock.Advance(TimeSpan.FromHours(13));
+            await Pump(clock, () => fake.Entered != 0);
+            clock.Advance(TimeSpan.FromSeconds(20));
+            await Tick(clock);
+            Assert.Contains(Id(8), h.Service.CoveredLibraries);
+            fake.Add(3); h.EmitAdd(3);
+            await Pump(clock, () => SentEvents(h).Any(e => e.GetProperty("op").GetString() == "add"));
+        }
+        finally { release.Set(); await h.Service.StopAsync(default); }
     }
 
     [Fact] public async Task InventoryAlreadyInFlightCannotClassifyALaterImport()

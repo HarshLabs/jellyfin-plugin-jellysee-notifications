@@ -734,16 +734,17 @@ public sealed class NotificationService : BackgroundService
                 var coverage = Volatile.Read(ref covered);
                 bool allCovered = inventoryComplete && journal.State.Libraries.Values.All(l => coverage.Contains(l.Id));
                 bool censusComplete = allCovered && scan is null;
-                if (scan is null && inventoryComplete && engine.BudgetAvailable() && !lanes.Stuck && (audit != null || journal.State.Index.Count > 0))
+                if (inventoryComplete && audit == null && scan == null && journal.State.Index.Count > 0)
+                    audit = new DailyAudit(journal.State, Mono, now);
+                if (inventoryComplete && engine.BudgetAvailable() && !lanes.AuditStuck && audit is { } daily)
                 {
-                    audit ??= new DailyAudit(journal.State, Mono);
                     try
                     {
-                        if (audit.Advance(lanes, engine, timeProvider, now)) audit = null;
+                        if (daily.Advance(lanes, engine, timeProvider, now)) audit = null;
                     }
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException))
-                    { audit!.SkipFailedRead(); SetError("reconcileFailed"); }
+                    { daily.SkipFailedRead(); diagnostics.Record("reconcileFailed"); }
                 }
                 if (allCovered)
                 {
@@ -992,9 +993,19 @@ public sealed class NotificationService : BackgroundService
     }
     // Walk a stable set at a uniform rate over a day. A newer update or
     // removal always wins over an outstanding audit sample.
-    private sealed class DailyAudit(State state, long began)
+    private sealed class DailyAudit
     {
-        private readonly string[] ids = state.Index.Keys.Order(StringComparer.Ordinal).ToArray();
+        private readonly string[] ids;
+        private readonly long began;
+        public DailyAudit(State state, long stamp, long now)
+        {
+            began = stamp;
+            // Restart at the current UTC slot so frequent restarts don't
+            // continually sample only the first titles.
+            var ordered = state.Index.Keys.Order(StringComparer.Ordinal).ToArray();
+            int offset = (int)(now % 86400 * ordered.Length / 86400);
+            ids = [.. ordered.AsSpan(offset), .. ordered.AsSpan(0, offset)];
+        }
         private int position;
         private long? startSeq;
         public void SkipFailedRead()
@@ -1009,7 +1020,7 @@ public sealed class NotificationService : BackgroundService
             if (position < due)
             {
                 startSeq ??= engine.State.Seq;
-                var items = lanes.ReadBatch("audit", ids, position, Math.Min(100, due - position), now);
+                var items = lanes.ReadBatch("audit", ids, position, Math.Min(100, due - position), now, audit: true);
                 engine.IndexMany(items.OfType<ItemSnapshot>().Select(i => i.Title).Where(t => engine.State.Index.ContainsKey(t.Id)), startSeq.Value);
                 position += items.Length;
                 startSeq = null;

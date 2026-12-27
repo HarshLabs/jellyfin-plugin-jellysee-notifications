@@ -147,6 +147,9 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     private readonly JellyfinCompat? adapter;
     internal readonly LibraryLane Census;
     internal readonly LibraryLane Live;
+    // Optional repairs cannot block required membership or live calls.
+    private readonly LibraryLane repairs;
+    internal bool AuditStuck => repairs.Stuck;
     // Only the processing loop accesses these bounded, short-lived immutable results.
     private readonly Dictionary<string, (long At, ItemSnapshot? Item)> items = new(StringComparer.Ordinal);
     private (long At, long? Slice, string[] Values)? users;
@@ -156,7 +159,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         this.compat = compat; this.key = key; this.clock = clock; this.tasks = tasks;
         adapter = compat as JellyfinCompat;
         adapter?.StartRoster(clock);
-        Census = new("census", clock); Live = new("live items", clock);
+        Census = new("census", clock); Live = new("live items", clock); repairs = new("daily audit", clock);
     }
     public bool ScanRunning => tasks?.ScheduledTasks.Any(t => t.ScheduledTask.Key == "RefreshLibrary" && t.State == TaskState.Running) == true;
     internal bool Stuck => Census.Stuck || Live.Stuck;
@@ -199,7 +202,7 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         var hashes = compat.AdminUserHashes(key).ToImmutableArray();
         return new AdminSnapshot(hashes, adapter?.SampleTime ?? clock.GetTimestamp());
     }, ct);
-    internal void NewSession() { adapter?.ResetRoster(); censusEpoch++; readEpoch++; Census.ForgetAll(); Live.ForgetAll(); items.Clear(); audiences.Clear(); users = null; }
+    internal void NewSession() { adapter?.ResetRoster(); censusEpoch++; readEpoch++; Census.ForgetAll(); Live.ForgetAll(); repairs.ForgetAll(); items.Clear(); audiences.Clear(); users = null; }
     public ItemSnapshot? Read(string id, long queuedAt, long now)
     {
         if (items.TryGetValue(id, out var cached) && clock.GetElapsedTime(cached.At) < TimeSpan.FromSeconds(20)) return cached.Item;
@@ -220,11 +223,12 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         items[id] = (clock.GetTimestamp(), result);
     }
     // Census batches never occupy the live queue. Yield early on slow storage.
-    internal ItemSnapshot?[] ReadBatch(string pass, string[] ids, int start, int count, long now)
+    internal ItemSnapshot?[] ReadBatch(string pass, string[] ids, int start, int count, long now, bool audit = false)
     {
         string request = "batch:" + pass + ":" + start;
-        Census.ForgetOther("batch:", request);
-        return Census.Poll(request, () =>
+        var lane = audit ? repairs : Census;
+        lane.ForgetOther("batch:", request);
+        return lane.Poll(request, () =>
         {
             long began = clock.GetTimestamp();
             List<ItemSnapshot?> results = new(count);
@@ -274,6 +278,6 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        adapter?.StopRoster(); Census.Dispose(); Live.Dispose();
+        adapter?.StopRoster(); Census.Dispose(); Live.Dispose(); repairs.Dispose();
     }
 }
