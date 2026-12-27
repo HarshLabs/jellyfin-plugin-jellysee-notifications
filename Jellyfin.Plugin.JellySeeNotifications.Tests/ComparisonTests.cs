@@ -318,4 +318,46 @@ public sealed partial class ReliabilityTests
         folder.PhysicalFolderIds = [one.Id, two.Id];
         await Poll(() => Assert.Empty(lanes.Ids(Id(8))));
     }
+
+    [Fact] public async Task EvictedPendingAdditionCannotRegainLiveAuthority()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        Seed(temp.Path, now);
+        // Restore a saturated pending queue while the roster is unavailable.
+        // The oldest admission has not reached the index.
+        using (var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true))
+        {
+            for (int i = 1; i <= State.Capacity; i++)
+            {
+                long at = now - (i == 1 ? 1200 : 600);
+                j.State.Apply(new() { Kind = "notice", Notice = Event(i) with
+                {
+                    Stage = i == 1 ? "pendingAdd" : "pendingRemove", Op = i == 1 ? "add" : "rm",
+                    Id = i == 1 ? Id(2) : Id(10000 + i), FirstSeenAt = at, QueuedAt = at, At = at,
+                    SetupHash = Identity.Hash("fixture"), Folders = [Id(8)]
+                } });
+            }
+            j.Compact();
+        }
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)], Failure = "roster" };
+        fake.Add(1); fake.Add(2);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.BlockOp = "ids"; fake.Block = release;
+            clock.Advance(TimeSpan.FromMinutes(16));
+            await Pump(clock, () => fake.Entered != 0);
+            fake.Add(3); h.EmitAdd(3);
+            await Pump(clock, () => h.Service.Snapshot.DroppedTotal == 1);
+            Assert.Empty(h.Service.CoveredLibraries);
+            release.Set();
+            await Pump(clock, () => fake.Queries.Count >= 3 && h.Service.Snapshot.DroppedTotal >= 2 && h.Service.CoveredLibraries.Contains(Id(8)));
+        }
+        finally { release.Set(); await h.Service.StopAsync(default); }
+        using var restored = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        Assert.Equal("recovery", Assert.Single(restored.State.Notices.Values, n => n.Id == Id(2)).Origin);
+    }
 }

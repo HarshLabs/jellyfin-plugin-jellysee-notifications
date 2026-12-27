@@ -84,10 +84,13 @@ public sealed class Engine
         }
     }
     private void Retire(string eventId) { CancelNotice(eventId); journal.Commit(new Change { Kind = "retire", Key = eventId }); }
+    internal Action<Notice>? AdditionLost { get; set; }
     public void Drop(string eventId)
     {
+        var lost = State.Notices.GetValueOrDefault(eventId);
         CancelNotice(eventId);
         journal.Commit(new Change() { Kind = "retire", Key = eventId }, new() { Kind = "health", Health = State.Health with { Dropped = State.Health.Dropped + 1 } });
+        if (lost?.Op == "add") AdditionLost?.Invoke(lost);
     }
     public void Put(Notice notice)
     {
@@ -123,6 +126,8 @@ public sealed class Engine
         changes.Add(new() { Kind = "notice", Notice = original });
         changes.Add(new() { Kind = "notice", Notice = hint with { EnqueuedSeq = State.Seq + 1 } });
         journal.Commit(changes.ToArray());
+        foreach (var victim in victims)
+            if (victim.Op == "add") AdditionLost?.Invoke(victim);
     }
     private bool AdmitCoverage(string[]? folders, out string? id)
     {

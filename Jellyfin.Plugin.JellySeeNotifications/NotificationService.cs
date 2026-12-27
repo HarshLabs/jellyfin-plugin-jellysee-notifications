@@ -372,6 +372,22 @@ public sealed class NotificationService : BackgroundService
         if (tasks != null) tasks.TaskCompleted += RefreshEnded;
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
+        engine.AdditionLost = lost =>
+        {
+            // A pending admission can precede its first metadata sample. With
+            // no known route, any library could rediscover it as a fresh add.
+            if (lost.Folders.Length == 0)
+            {
+                UncoverLibraries();
+                reconciliation.Request();
+            }
+            else foreach (string folder in lost.Folders)
+            {
+                UncoverLibraries(folder);
+                reconciliation.Request(folder);
+            }
+            SetError("channelDropped");
+        };
         var baselineProgress = new Dictionary<string, int>(StringComparer.Ordinal);
         Scan? scan = null;
         DailyAudit? audit = null;
