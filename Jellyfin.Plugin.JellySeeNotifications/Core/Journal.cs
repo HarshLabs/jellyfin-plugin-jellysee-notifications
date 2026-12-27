@@ -44,21 +44,25 @@ public sealed class Journal : IDisposable
                 string original = directory;
                 if (versioned) { RefuseNewerSchema(original); directory = Path.Combine(directory, "v" + SchemaVersion); }
                 files = new StateDirectory(directory, pluginDataPath ?? Path.GetDirectoryName(Path.GetFullPath(directory))!, io.Token);
-                if (versioned && files.Length("migration.complete") == 0)
+                bool missingMarker = versioned && files.Length("migration.complete") == 0;
+                if (missingMarker && files.Length("snapshot.bin") == 0 && files.Length("journal.ndjson") == 0)
                 {
+                    // Read the legacy pair in place. Nothing appears in v6 until
+                    // the complete imported snapshot can be published atomically.
                     using var source = new StateDirectory(original, pluginDataPath ?? Path.GetDirectoryName(Path.GetFullPath(original))!, io.Token);
-                    foreach (string name in new[] { "snapshot.bin", "journal.ndjson" })
-                    {
-                        using var old = source.Read(name);
-                        if (old is not null) { if (old.Length > MaxFile) throw new InvalidDataException("Migration cap"); using var copy = files.Rewrite(name, old, old.Length); }
-                    }
-                    // Publish only after a complete imported snapshot. A failed import is retried from untouched released legacy files.
-                    Load();
-                    foreach (var n in State.Notices.Values.ToArray()) State.Apply(new() { Kind = "notice", Notice = n with { Origin = "recovery", FirstSeenAt = n.FirstSeenAt == 0 ? n.QueuedAt : n.FirstSeenAt } });
+                    Load(source);
+                    foreach (var n in State.Notices.Values.ToArray())
+                        State.Notices[n.EventId] = n with { Origin = "recovery", FirstSeenAt = n.FirstSeenAt == 0 ? n.QueuedAt : n.FirstSeenAt };
                     CompactCore();
-                    using var marker = files.Rewrite("migration.complete", null, 0); marker.WriteByte(1); marker.Flush(true);
                 }
-                else Load(); writer!.Seek(0, SeekOrigin.End);
+                else Load(files);
+                if (missingMarker)
+                {
+                    var marker = files.Create("migration.complete.tmp");
+                    try { marker.Stream.WriteByte(1); files.Replace(marker.Name, marker.Stream, "migration.complete"); }
+                    finally { marker.Stream.Dispose(); files.Discard(marker.Name); }
+                }
+                writer!.Seek(0, SeekOrigin.End);
             });
         }
         catch
@@ -129,9 +133,9 @@ public sealed class Journal : IDisposable
         return bytes;
     }
     private static void WriteLine(FileStream output, byte[] bytes) { output.Write(bytes); output.WriteByte((byte)'\n'); }
-    private void Load()
+    private void Load(StateDirectory source)
     {
-        using var snapshot = files.Read("snapshot.bin");
+        using var snapshot = source.Read("snapshot.bin");
         if (snapshot is not null)
         {
             try
@@ -179,12 +183,12 @@ public sealed class Journal : IDisposable
                 // quarantine destination, including an attacker-installed link.
                 using var quarantine = files.Rewrite("snapshot.bin.corrupt", snapshot, Math.Min(snapshot.Length, MaxFile));
                 snapshot.Dispose();
-                files.Remove("snapshot.bin");
+                if (source == files) files.Remove("snapshot.bin");
                 RecoveredCorruption = true;
             }
         }
-        using var log = files.Read("journal.ndjson");
-        if (log is null) { writer = files.Rewrite("journal.ndjson", null, 0); return; }
+        using var log = source.Read("journal.ndjson");
+        if (log is null) { if (source == files) writer = files.Rewrite("journal.ndjson", null, 0); return; }
         long good = 0;
         try
         {
@@ -205,7 +209,13 @@ public sealed class Journal : IDisposable
             }
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException or NullReferenceException or OverflowException)
-        { RecoveredCorruption = true; }
+        {
+            RecoveredCorruption = true;
+            // Keep the original evidence before replacing a dependent suffix
+            // with its verified prefix. A failed copy aborts the open.
+            using var quarantine = files.Rewrite("journal.ndjson.corrupt", log, Math.Min(log.Length, MaxFile));
+        }
+        if (source != files) return;
         // Recovery and future appends use a fresh exclusive inode. Existing hard
         // links cannot turn a replay-tail repair into an outside-file truncation.
         writer = files.Rewrite("journal.ndjson", log, good, closeInput: true);
@@ -269,7 +279,7 @@ public sealed class Journal : IDisposable
         // MoveFileEx overwrite may reject an open destination despite Delete
         // sharing. The flushed snapshot is already durable before closing the
         // old journal; failure now is recovered by replay on a fresh worker.
-        writer!.Dispose();
+        writer?.Dispose();
         writer = files.Rewrite("journal.ndjson", null, 0); operations = 0;
     }
     internal bool CanRestart => io.CanRestart;
