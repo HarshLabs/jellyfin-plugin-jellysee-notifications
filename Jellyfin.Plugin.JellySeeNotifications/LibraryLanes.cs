@@ -194,11 +194,15 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         users = (sample.At, slice, sample.Values);
         return sample.Values;
     }
-    internal Task<AdminSnapshot> Admins(CancellationToken ct) => Live.CallAsync(() =>
+    internal Task<AdminSnapshot> Admins(CancellationToken ct)
     {
-        var hashes = compat.AdminUserHashes(key).ToImmutableArray();
-        return new AdminSnapshot(hashes, adapter?.SampleTime ?? clock.GetTimestamp());
-    }, ct);
+        long queued = clock.GetTimestamp();
+        return Live.CallAsync(() =>
+        {
+            var hashes = adapter?.AdminUserHashes(key, queued) ?? compat.AdminUserHashes(key);
+            return new AdminSnapshot(hashes.ToImmutableArray(), adapter?.SampleTime ?? clock.GetTimestamp());
+        }, ct);
+    }
     internal void NewSession() { adapter?.ResetRoster(); censusEpoch++; readEpoch++; Census.ForgetAll(); Live.ForgetAll(); items.Clear(); audiences.Clear(); users = null; }
     public ItemSnapshot? Read(string id, long queuedAt, long now)
     {
@@ -233,7 +237,8 @@ internal sealed class LibraryLanes : INotificationLibrary, IDisposable
         var result = Live.Poll("audience:" + route + ":" + readEpoch, () =>
         {
             var item = id is null ? null : compat.Get(id);
-            string[] usersNow = id is not null && (item is null || !compat.IsTitle(item)) ? [] : compat.Audience(item, folders, key).ToArray();
+            string[] usersNow = id is not null && (item is null || !compat.IsTitle(item)) ? [] :
+                adapter?.Audience(item, folders, key, queued) ?? compat.Audience(item, folders, key).ToArray();
             long at = adapter != null && usersNow.Length > 0 ? adapter.SampleTime : clock.GetTimestamp();
             return (Users: usersNow, At: now + (long)Math.Floor(clock.GetElapsedTime(queued, at).TotalSeconds));
         });

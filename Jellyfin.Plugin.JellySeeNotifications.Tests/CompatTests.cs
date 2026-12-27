@@ -1,10 +1,11 @@
 using System.Reflection;
 using Jellyfin.Data;
+using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
-using MediaBrowser.Controller.Entities.Movies;
+
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Entities;
@@ -65,6 +66,68 @@ public sealed class CompatTests
         }
         Assert.Null(updated);
     }
+    [Theory]
+    [InlineData("title")]
+    [InlineData("admins")]
+    [InlineData("batch")]
+    [InlineData("import")]
+    public async Task QueuedDecisionsShareOnlyFreshUserSamples(string scenario)
+    {
+        var clock = new ReliabilityTests.Clock();
+        var user = new User("fixture", "auth", "reset") { Id = Guid.NewGuid() };
+        user.SetPermission(PermissionKind.IsAdministrator, true);
+        int queries = 0;
+        var manager = Stub.Create<IUserManager>((method, _) =>
+        {
+            if (method.Name is "add_OnUserUpdated" or "remove_OnUserUpdated") return null;
+            Interlocked.Increment(ref queries);
+            return new[] { user };
+        });
+        var library = Stub.Create<ILibraryManager>((method, args) => method.Name switch
+        {
+            "GetItemById" => new Movie { Id = (Guid)args![0]!, Visible = true },
+            "GetCollectionFolders" => new List<Folder> { new VisibleFolder { Visible = true } },
+            _ => throw new NotSupportedException(method.Name)
+        });
+        using var lanes = new LibraryLanes(new JellyfinCompat(library, manager, null!), "key", clock);
+        async Task<string[]> Audience(int i)
+        {
+            for (int attempt = 0; ; attempt++)
+                try { return lanes.Audience(Id(i), [], 1000); }
+                catch (LibraryPendingException) when (attempt < 200) { await Task.Delay(2); }
+        }
+
+        Assert.Single(await Audience(1));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        user = new User("fixture", "auth", "reset") { Id = user.Id };
+        user.SetPermission(PermissionKind.IsDisabled, true); // Policy replacement without OnUserUpdated.
+        if (scenario == "admins") Assert.Empty((await lanes.Admins(default)).Hashes);
+        else if (scenario == "title") Assert.Empty(await Audience(2));
+        else
+        {
+            int groups = scenario == "batch" ? 1 : 5;
+            for (int group = 0; group < groups; group++)
+            {
+                // Keep the worker busy while the next eight decisions queue up.
+                using var release = new ManualResetEventSlim();
+                var busy = lanes.Live.CallAsync(() => release.Wait(TimeSpan.FromSeconds(5)), default);
+                int first = 2 + group * 8;
+                try
+                {
+                    for (int id = first; id < first + 8; id++)
+                    {
+                        if (scenario == "import") clock.Advance(TimeSpan.FromMilliseconds(50));
+                        Assert.Throws<LibraryPendingException>(() => lanes.Audience(Id(id), [], 1000));
+                    }
+                }
+                finally { release.Set(); }
+                Assert.True(await busy);
+                for (int id = first; id < first + 8; id++) Assert.Empty(await Audience(id));
+            }
+            Assert.Equal(1 + groups, queries);
+        }
+    }
+
     [Fact] public void IdQueryUsesPhysicalRootsUnpagedAcrossDeepTenThousandItemLibrary()
     {
         var folder = new CollectionFolder { Id = Guid.ParseExact(Id(8), "N"), PhysicalFolderIds = [Guid.ParseExact(Id(9), "N")] };
@@ -103,7 +166,7 @@ public sealed class CompatTests
         var allowed = new User("allowed", "auth", "reset") { Id = Guid.ParseExact(Id(1), "N") };
         var disabled = new User("disabled", "auth", "reset") { Id = Guid.ParseExact(Id(2), "N") }; disabled.SetPermission(PermissionKind.IsDisabled, true);
         var folder = new VisibleFolder { Visible = true };
-        var item = new VisibleMovie { Visible = true };
+        var item = new Movie { Visible = true };
         var library = Stub.Create<ILibraryManager>((m, _) => m.Name == "GetCollectionFolders" ? new List<Folder> { folder } : throw new NotSupportedException(m.Name));
         var compat = new JellyfinCompat(library, Users([allowed, disabled]), Stub.Create<IServerApplicationPaths>((_, _) => "unused"));
         Assert.Single(compat.Audience(item, [], "key"));
@@ -122,9 +185,10 @@ public sealed class CompatTests
         public bool Visible { get; set; }
         public override bool IsVisible(User user, bool skipAllowedTagsCheck = false) => Visible;
     }
-    private sealed class VisibleMovie : Movie
+    private sealed class Movie : MediaBrowser.Controller.Entities.Movies.Movie
     {
         public bool Visible { get; set; }
+        public override SourceType SourceType => SourceType.Library;
         public int Checks { get; private set; }
         public override bool IsVisibleStandalone(User user) { Checks++; return Visible; }
     }
