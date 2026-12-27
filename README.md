@@ -1,8 +1,8 @@
 # JellySee Notifications
 
 Jellyfin plugin release 1.1.0.0 for audience-scoped library notifications in JellySee.
-Separate binaries support Jellyfin **10.11** (.NET 9, Controller/Model 10.11.8)
-and **12** (.NET 10, Controller/Model 12.0.0-rc3). The 10.11 DLL/package version is
+Separate binaries support Jellyfin **10.11** (.NET 9, Controller/Model 10.11.0)
+and **12** (.NET 10, Controller/Model 12.0.0). The 10.11 DLL/package version is
 **1.1.0.0**; the 12 DLL/package version is **1.1.0.1**, so upgrading the server
 also offers a strictly newer compatible plugin. Jellyfin 10.10 is unsupported.
 Version 1.1.0 adds supervised recovery, independent v3 health, entitled outage
@@ -51,6 +51,8 @@ thirty minutes. Disabled users are excluded. Addition audiences require both
 `IsVisibleStandalone(user)` and a visible `CollectionFolder` returned by Jellyfin;
 there is no additional interpretation of library allowlists or blocklists.
 Removal audiences use current access to the indexed logical libraries.
+The live worker reuses the user roster for up to twenty seconds. A Jellyfin
+user update invalidates it immediately.
 
 One processing loop owns notification state. Callbacks enqueue bounded signals
 with immutable receipt time and coverage. Census and live metadata calls run on
@@ -140,6 +142,15 @@ Events and bindings share twenty requests per sliding minute. Independent v3
 heartbeats run every ten minutes with a twenty-minute lease, progress, boot id,
 real assembly version, current verified admin hashes and last-known counters.
 One monotonic limiter caps all attempts at twelve/hour across worker sessions.
+The first heartbeat waits up to thirty seconds for storage. If the admin lookup
+fails, the last verified set expires thirty minutes after verification.
+
+Local health fails after two consecutive credential rejections, fifteen minutes
+without successful relay contact despite attempts, five minutes of failed
+roster or item evaluation, or more than twenty minutes waiting on an addition.
+Sustained evaluation and roster failures also set `requiredCallStuck`. A refresh
+of covered libraries does not count as lost coverage. During initial indexing,
+new progress resets the thirty-minute coverage timer.
 Individual alerts expire thirty minutes after observation for every audience.
 
 ## Bounds and known losses
@@ -205,10 +216,12 @@ transparency aid, not authentication. Jellyfin's manifest MD5 checks only corrup
 
 ## Build, tests and release preparation
 
-Run `./build.sh` with the .NET 10 SDK (and .NET 9 targeting packs, restored by the
-SDK). It performs locked restore, Release builds of both target frameworks, xUnit
-checks on .NET 10, and offline packaging/manifest checks. No running server or
-relay is needed. Tests use fake transports and library adapters; no HTTP is sent.
+Run `./build.sh` with the .NET 10 SDK and both .NET 9 and .NET 10 runtimes.
+It restores the locked projects, builds both Release DLLs and runs xUnit on
+both frameworks in parallel. The compatibility check restores each Jellyfin
+package set separately, resolves the plugin's references and exercises the
+user lookup on 10.11.0, 10.11.6, 10.11.8, 10.11.9, 10.11.11, 12.0.0 and 12.4.0.
+Packaging checks run offline. Tests use fake transports and need no running server.
 To prepare archives after a Release build:
 
 ```sh
