@@ -91,3 +91,31 @@ for (const failure of ['read','save']) test('Show ' + failure + ' errors', async
     if (failure === 'save') await submit(page, 'replacement');
     assert.match(await page.innerText('body'), failure === 'save' ? /could not save/i : /could not (load|read|refresh).*status/i);
 });
+test('Unreadable configuration blocks even a form submission', async t => {
+    const page = await fixture(t);
+    await page.evaluate(() => {
+        result.readFailed = true;
+        document.querySelector('#JellySeeNotificationsPage').dispatchEvent(new Event('pageshow'));
+    });
+    await submit(page, 'replacement');
+    assert.deepEqual(await page.evaluate(() => saves), []);
+    assert.ok(await page.isDisabled('button[type=submit]'));
+    assert.match(await page.innerText('#Action'), /restore.*restart/i);
+});
+for (const [code, action] of [['invalidConfiguration', /XML/i], ['indexFull', /permanent.*backup|back up.*index/i]]) {
+    test('Owner can act on ' + code, async t => {
+        const page = await fixture(t);
+        await page.evaluate(code => {
+            saved.Secret = 'fixture';
+            result.status.ErrorCode = code;
+            document.querySelector('#JellySeeNotificationsPage').dispatchEvent(new Event('pageshow'));
+        }, code);
+        assert.match(await page.innerText('#Action'), action);
+    });
+}
+for (const id of ['Enabled', 'Secret']) test(id + ' has an associated description', async t => {
+    const page = await fixture(t);
+    const description = await page.locator('#' + id).evaluate(input =>
+        document.getElementById(input.getAttribute('aria-describedby'))?.textContent);
+    assert.match(description || '', id === 'Secret' ? /blank to keep/i : /send library changes/i);
+});

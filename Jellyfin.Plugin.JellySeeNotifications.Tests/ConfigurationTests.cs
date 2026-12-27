@@ -14,7 +14,7 @@ public sealed partial class ReliabilityTests
             Proxy<MediaBrowser.Model.Serialization.IXmlSerializer>((method, args) =>
             {
                 if (method.Name == "DeserializeFromFile") return stored ?? throw new InvalidDataException();
-                File.WriteAllText((string)args![1]!, "serialized");
+                ((Stream)args![1]!).Write("serialized"u8);
                 if (failSave) throw new IOException();
                 return null;
             }));
@@ -97,6 +97,32 @@ public sealed partial class ReliabilityTests
         Assert.Single(reopened.State.Notices);
         Assert.Single(reopened.State.Bindings);
         Assert.Equal("<broken", File.ReadAllText(plugin.ConfigurationFilePath));
+    }
+
+    [Fact] public void UnreadableSettingsBlockApiSave()
+    {
+        using var temp = new TempDirectory();
+        var plugin = TestPlugin(temp.Path, null);
+        File.WriteAllText(plugin.ConfigurationFilePath, "<broken");
+        Assert.Throws<InvalidOperationException>(() => plugin.UpdateConfiguration(new PluginConfiguration { Secret = "replacement" }));
+        Assert.Equal("<broken", File.ReadAllText(plugin.ConfigurationFilePath));
+        Assert.True(plugin.Configuration.ReadFailed);
+    }
+
+    [UnixTheory, InlineData(true), InlineData(false)]
+    public void SettingsStayPrivate(bool existing)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var temp = new TempDirectory();
+        var plugin = TestPlugin(temp.Path, new());
+        const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        if (existing)
+        {
+            File.WriteAllText(plugin.ConfigurationFilePath, "fixture");
+            File.SetUnixFileMode(plugin.ConfigurationFilePath, owner);
+        }
+        plugin.UpdateConfiguration(new PluginConfiguration { Secret = "replacement" });
+        Assert.Equal(owner, File.GetUnixFileMode(plugin.ConfigurationFilePath));
     }
 
     [Fact] public void FailedSaveNeverActivatesReplacement()

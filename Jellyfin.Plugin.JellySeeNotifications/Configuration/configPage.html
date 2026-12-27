@@ -10,13 +10,13 @@
 <p id="Error" role="alert"></p>
 <form id="JellySeeNotificationsForm">
     <div class="checkboxContainer checkboxContainer-withDescription">
-        <label><input is="emby-checkbox" type="checkbox" id="Enabled"><span>Enable notifications</span></label>
-        <div class="fieldDescription">Send library changes to the JellySee relay. Titles, paths and usernames stay on this server.</div>
+        <label><input is="emby-checkbox" type="checkbox" id="Enabled" aria-describedby="EnabledHelp"><span>Enable notifications</span></label>
+        <div class="fieldDescription" id="EnabledHelp">Send library changes to the JellySee relay. Titles, paths and usernames stay on this server.</div>
     </div>
     <div class="inputContainer">
         <label class="inputLabel" for="Secret">Replace relay secret</label>
-        <input is="emby-input" type="password" id="Secret" autocomplete="new-password" style="max-width:100%;box-sizing:border-box">
-        <div class="fieldDescription">Use the same secret as JellySee's Webhook integration. Leave blank to keep the saved secret.</div>
+        <input is="emby-input" type="password" id="Secret" aria-describedby="SecretHelp" autocomplete="new-password" style="max-width:100%;box-sizing:border-box">
+        <div class="fieldDescription" id="SecretHelp">Use the same secret as JellySee's Webhook integration. Leave blank to keep the saved secret.</div>
     </div>
     <div class="checkboxContainer"><label><input is="emby-checkbox" type="checkbox" id="ClearSecret"><span>Clear the saved secret</span></label></div>
     <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
@@ -28,6 +28,7 @@
     'use strict';
     var pluginId = '467b751b-71c7-4e3d-a688-8ef46193d251';
     var page = document.querySelector('#JellySeeNotificationsPage');
+    var save = page.querySelector('button[type=submit]');
     function field(id) { return page.querySelector('#' + id); }
     function show(id, value) { field(id).textContent = value; }
     function date(seconds) { return seconds == null ? 'None recorded' : new Date(seconds * 1000).toLocaleString(); }
@@ -38,7 +39,7 @@
         var code = s.ErrorCode;
         var action = {
             unauthorized: 'Check that the relay secret matches JellySee.',
-            invalidConfiguration: 'Check the relay address and secret in the plugin settings.',
+            invalidConfiguration: 'Check the secret here, or restore the original RelayOrigin in the plugin XML file and restart Jellyfin.',
             relayUnreachable: 'Check the server’s internet connection and relay access.',
             adapterUnavailable: 'Check the Jellyfin logs for user lookup errors.',
             itemEvaluationFailed: 'Check Jellyfin’s library and user access settings.',
@@ -52,7 +53,7 @@
         if (s.StorageUnavailable) action = 'Check free space and write access to the plugin data folder.';
         if (runtime.newerState) action = 'Install the newer plugin version that wrote this data.';
         else if (runtime.stalled || s.RestartRequired || code === 'restartRequired' || code === 'jellyfinStalled') action = 'Restart Jellyfin to release the blocked operation.';
-        else if (s.IndexFull || code === 'indexFull') action = 'Reduce the library to fewer than 200,000 indexed titles.';
+        else if (s.IndexFull || code === 'indexFull') action = 'The index limit is permanent for this state. Reduce the library below 200,000 titles and follow the README backup and rebuild steps.';
         else if (s.TooManyUsers || code === 'tooManyUsers') action = 'Check the limits of 2,000 users and 64 administrators.';
         if (runtime.readFailed) state('Jellyfin could not read the saved settings.', 'Restore the plugin configuration file and restart Jellyfin.');
         else if (config.Enabled && config.Secret && (config.Secret.length > 4096 || !config.Secret.trim()))
@@ -85,6 +86,7 @@
         show('Times', '');
         try {
             var runtime = await ApiClient.getJSON(ApiClient.getUrl('JellySeeNotifications/Diagnostics'));
+            save.disabled = Boolean(runtime.readFailed);
             render(config, runtime);
         } catch (error) {
             state('Could not refresh notification status.', 'Check your connection and reopen this page.');
@@ -106,18 +108,17 @@
         state('', '');
         show('Times', '');
         show('Diagnostics', '');
-        var save = page.querySelector('button[type=submit]');
         save.disabled = true;
         try {
             var config = await ApiClient.getPluginConfiguration(pluginId);
             reset(config);
             await refresh(config);
-            save.disabled = false;
         } catch (error) { show('Error', 'Could not load settings. Reopen this page to try again.'); }
         finally { Dashboard.hideLoadingMsg(); }
     });
     field('JellySeeNotificationsForm').addEventListener('submit', async function (event) {
         event.preventDefault();
+        if (save.disabled) return;
         var replacement = field('Secret').value.trim();
         if (replacement.length > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(replacement)) {
             show('Error', 'Use a relay secret of at most 4,096 characters without control characters.');

@@ -52,13 +52,17 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         if (next.Secret.Length > 4096 || next.Secret.Any(char.IsControl)) throw new ArgumentException("Invalid relay secret.");
         lock (saves)
         {
+            if (Configuration.ReadFailed) throw new InvalidOperationException("Restore the saved configuration and restart Jellyfin.");
             next.RetiredSecrets = Credentials.Rotate(Configuration, next.Secret, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             string path = ConfigurationFilePath;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             string temp = path + "." + Guid.NewGuid().ToString("N");
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            var stream = new FileStream(temp, options);
             try
             {
-                XmlSerializer.SerializeToFile(next, temp);
+                using (stream) XmlSerializer.SerializeToStream(next, stream);
                 lock (Handoff)
                 {
                     if (uninstalled) throw new InvalidOperationException();
