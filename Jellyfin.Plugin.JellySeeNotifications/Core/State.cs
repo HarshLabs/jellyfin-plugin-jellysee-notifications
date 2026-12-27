@@ -57,7 +57,7 @@ public sealed class State
         if (changes.Length is 0 or > 256) throw new InvalidDataException("Transaction cap");
         foreach (var change in changes) ValidateChangeShape(change);
         // Save only touched keys. Bulk and library-route rewrites are rare and touch a bounded set.
-        bool bulkRewrite = changes.Any(c => c.Kind is "bulk" or "unsetup");
+        bool bulkRewrite = changes.Any(c => c.Kind is "bulk" or "unsetup" or "reroute");
         var noticeKeys = changes.SelectMany(c => c.Kind is "notice" or "bulk" ? new[] { c.Notice?.EventId ?? throw new InvalidDataException() } : c.Kind == "retire" ? new[] { c.Key! } : Array.Empty<string>()).Distinct().ToArray();
         var allNotices = bulkRewrite ? new Dictionary<string, Notice>(Notices, StringComparer.Ordinal) : null;
         var directTitleKeys = changes.Where(c => c.Kind is "title" or "remove").Select(c => c.Title?.Id ?? c.Tombstone!.Id);
@@ -209,6 +209,8 @@ public sealed class State
                 RequireId(pair[0]); RequireId(pair[1]);
                 foreach (var title in Index.Values.Where(t => t.Folders.Contains(pair[0])).ToArray())
                     Index[title.Id] = title with { Folders = title.Folders.Select(f => f == pair[0] ? pair[1] : f).Distinct().Order().ToArray() };
+                foreach (var work in Notices.Values.Where(n => n.Op is "rm" or "rmbulk" && n.Folders.Contains(pair[0])).ToArray())
+                    Notices[work.EventId] = work with { Folders = work.Folders.Select(f => f == pair[0] ? pair[1] : f).Distinct().Order().ToArray() };
                 break;
             case "unroute":
                 string folder = RequireId(c.Key);
