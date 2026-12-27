@@ -276,7 +276,10 @@ public sealed class NotificationService : BackgroundService
                         if (!ReferenceEquals(Interlocked.CompareExchange(ref admins, next, previous), previous)) throw new LibraryPendingException();
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch (LibraryPendingException) { /* Keep the verified sample until the next heartbeat. */ }
+                    catch (LibraryPendingException)
+                    {
+                        if (!lanes.Stuck) ImmutableInterlocked.Update(ref admins, static a => a with { ErrorCode = "none" });
+                    }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; ImmutableInterlocked.Update(ref admins, a => a with { ErrorCode = cause }); diagnostics.Record(cause); }

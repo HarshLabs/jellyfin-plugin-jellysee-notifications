@@ -853,10 +853,12 @@ public sealed class ReliabilityTests
         finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
-    [Fact] public async Task UserUpdateDuringAdminLookupKeepsVerifiedListWithoutError()
+    [Theory] [InlineData(false)] [InlineData(true)]
+    public async Task UserUpdateDuringAdminLookupKeepsVerifiedListWithoutError(bool previousTimeout)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
-        var fake = new CompatFake();
+        using var release = new ManualResetEventSlim();
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] };
         using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
         Delegate? updated = null;
         int queries = 0;
@@ -873,24 +875,41 @@ public sealed class ReliabilityTests
         try
         {
             int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
-            await Pump(clock, () => Beats() == 1);
+            await Pump(clock, () => Beats() == 1 && h.Service.CoveredLibraries.Contains(Id(8)));
             long verified = h.Service.Snapshot.AdminStamp;
+            int pendingBeat = previousTimeout ? 3 : 2;
+            if (previousTimeout)
+            {
+                // Finish the periodic roster check before blocking the administrator lookup.
+                clock.Advance(TimeSpan.FromSeconds(580) - clock.GetElapsedTime(verified));
+                await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+                fake.Block = release; fake.BlockOp = "admins";
+                clock.Advance(TimeSpan.FromSeconds(20));
+                await Pump(clock, () => fake.Entered != 0);
+                clock.Advance(TimeSpan.FromSeconds(16));
+                await Pump(clock, () => Beats() == 2 && h.Service.CoveredLibraries.IsEmpty);
+                release.Set();
+                await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Service.Snapshot.ErrorCode == "requiredCallTimeout");
+                Assert.Equal("not", h.Service.Health().Health);
+            }
             fake.AdminLookup = adapter.AdminUserHashes;
             clock.Advance(TimeSpan.FromMinutes(10));
-            await Pump(clock, () => Beats() == 2);
+            await Pump(clock, () => Beats() == pendingBeat && h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
             using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
             Assert.Equal(1, queries);
             Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
             Assert.Equal(UserHash, Assert.Single(beat.RootElement.GetProperty("adminUserHashes").EnumerateArray()).GetString());
             Assert.Equal("none", beat.RootElement.GetProperty("errorCode").GetString());
+            Assert.False(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
             Assert.Equal("none", h.Service.Snapshot.ErrorCode);
+            Assert.Equal("healthy", h.Service.Health().Health);
 
             clock.Advance(TimeSpan.FromMinutes(10));
-            await Pump(clock, () => Beats() == 3);
+            await Pump(clock, () => Beats() == pendingBeat + 1);
             Assert.Equal(2, queries);
             Assert.Empty(h.Service.Snapshot.AdminUserHashes);
         }
-        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); adapter.StopRoster(); }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); adapter.StopRoster(); }
     }
 
     [Fact] public async Task LiveLaneRecoversAfterThirtyMinuteStallWithoutRestart()
