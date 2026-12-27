@@ -109,13 +109,13 @@ public sealed partial class ReliabilityTests
         Assert.True(plugin.Configuration.ReadFailed);
     }
 
-    [UnixTheory, InlineData(true), InlineData(false)]
-    public void SettingsStayPrivate(bool existing)
+    [UnixTheory, InlineData(false, false), InlineData(true, false), InlineData(true, true)]
+    public void SettingsStayPrivate(bool existing, bool readOnly)
     {
         if (OperatingSystem.IsWindows()) return;
         using var temp = new TempDirectory();
         var plugin = TestPlugin(temp.Path, new());
-        const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var owner = readOnly ? UnixFileMode.UserRead : UnixFileMode.UserRead | UnixFileMode.UserWrite;
         if (existing)
         {
             File.WriteAllText(plugin.ConfigurationFilePath, "fixture");

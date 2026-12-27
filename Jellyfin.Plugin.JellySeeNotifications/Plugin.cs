@@ -58,7 +58,11 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             string temp = path + "." + Guid.NewGuid().ToString("N");
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
-            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                options.UnixCreateMode = File.Exists(path) ? File.GetUnixFileMode(path) & owner : owner;
+            }
             var stream = new FileStream(temp, options);
             try
             {
