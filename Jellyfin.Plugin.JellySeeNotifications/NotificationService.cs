@@ -269,6 +269,7 @@ public sealed class NotificationService : BackgroundService
                         Volatile.Write(ref admins, new(overflow ? [] : hashes, sample.At, overflow, overflow ? "tooManyUsers" : "none"));
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (LibraryPendingException) { /* Keep the verified sample until the next heartbeat. */ }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; Volatile.Write(ref admins, admins with { ErrorCode = cause }); diagnostics.Record(cause); }

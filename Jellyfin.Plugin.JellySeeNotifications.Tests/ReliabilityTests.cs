@@ -778,6 +778,46 @@ public sealed class ReliabilityTests
         finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Fact] public async Task UserUpdateDuringAdminLookupKeepsVerifiedListWithoutError()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var fake = new CompatFake();
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        Delegate? updated = null;
+        int queries = 0;
+        var manager = Proxy<IUserManager>((method, args) =>
+        {
+            if (method.Name == "add_OnUserUpdated") { updated = (Delegate)args![0]!; return null; }
+            if (method.Name == "remove_OnUserUpdated") return null;
+            if (++queries == 1) updated!.DynamicInvoke(null, null);
+            return Array.Empty<Jellyfin.Database.Implementations.Entities.User>();
+        });
+        var adapter = new JellyfinCompat(null!, manager, null!);
+        adapter.StartRoster(clock);
+        await h.Service.StartAsync(default);
+        try
+        {
+            int Beats() => h.Posts.Count(p => p.Route == "heartbeat");
+            await Pump(clock, () => Beats() == 1);
+            long verified = h.Service.Snapshot.AdminStamp;
+            fake.AdminLookup = adapter.AdminUserHashes;
+            clock.Advance(TimeSpan.FromMinutes(10));
+            await Pump(clock, () => Beats() == 2);
+            using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+            Assert.Equal(1, queries);
+            Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
+            Assert.Equal(UserHash, Assert.Single(beat.RootElement.GetProperty("adminUserHashes").EnumerateArray()).GetString());
+            Assert.Equal("none", beat.RootElement.GetProperty("errorCode").GetString());
+            Assert.Equal("none", h.Service.Snapshot.ErrorCode);
+
+            clock.Advance(TimeSpan.FromMinutes(10));
+            await Pump(clock, () => Beats() == 3);
+            Assert.Equal(2, queries);
+            Assert.Empty(h.Service.Snapshot.AdminUserHashes);
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); adapter.StopRoster(); }
+    }
+
     [Fact] public async Task LiveLaneRecoversAfterThirtyMinuteStallWithoutRestart()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
@@ -2563,7 +2603,8 @@ public sealed class ReliabilityTests
         public bool IsTitle(BaseItem item) => true;
         public Title Describe(BaseItem item, long seq, int life) { Wait("describe"); return new(item.Id.ToString("N"), "Movie", DescribeFolders, Digest, seq, life); }
         internal string[] AdminHashes = [UserHash];
-        public string[] AdminUserHashes(string serverKey) { Wait("admins"); return AdminHashes; }
+        internal Func<string, string[]>? AdminLookup;
+        public string[] AdminUserHashes(string serverKey) { Wait("admins"); return AdminLookup?.Invoke(serverKey) ?? AdminHashes; }
         internal bool ReadyValue = true;
         internal readonly ConcurrentBag<string> Reads = [];
         public bool Ready(BaseItem item, long queuedAt, long now) { Reads.Add(item.Id.ToString("N")); return ReadyValue; }
