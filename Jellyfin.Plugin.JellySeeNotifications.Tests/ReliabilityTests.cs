@@ -1114,7 +1114,7 @@ public sealed class ReliabilityTests
         await h.Service.StartAsync(default); await Until(() => opens == 1);
         clock.Advance(TimeSpan.FromSeconds(29)); await Task.Delay(25); Assert.Empty(h.Posts);
         clock.Advance(TimeSpan.FromSeconds(1)); await Until(() => h.Posts.Count != 0);
-        for (int i = 0; i < 4; i++) { clock.Advance(TimeSpan.FromMinutes(10)); await Until(() => h.Posts.Count >= i + 2); }
+        for (int i = 0; i < 4; i++) { clock.Advance(TimeSpan.FromMinutes(10)); await Pump(clock, () => h.Posts.Count >= i + 2); }
         var posts = h.Posts.ToArray(); Assert.All(posts, p => { using var j = JsonDocument.Parse(p.Body); Assert.Equal(3, j.RootElement.GetProperty("v").GetInt32()); Assert.Equal(1200, j.RootElement.GetProperty("leaseSeconds").GetInt32()); Assert.Equal(typeof(Plugin).Assembly.GetName().Version!.ToString(), j.RootElement.GetProperty("version").GetString()); });
         using var last = JsonDocument.Parse(posts[^1].Body); Assert.True(last.RootElement.GetProperty("progressAge").GetInt64() > 300);
         blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4));
