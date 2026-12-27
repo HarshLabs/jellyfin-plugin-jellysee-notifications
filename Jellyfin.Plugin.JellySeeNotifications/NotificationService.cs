@@ -36,6 +36,7 @@ public sealed class NotificationService : BackgroundService
     private readonly Dictionary<string, int> signalledAdds = new(StringComparer.Ordinal);
     private ImmutableHashSet<string> covered = ImmutableHashSet<string>.Empty;
     private RuntimeSnapshot snapshot;
+    private readonly TaskCompletionSource storageOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private AdminSnapshot admins = new([], 0);
     private RuntimeSnapshot CurrentSnapshot()
     {
@@ -200,6 +201,7 @@ public sealed class NotificationService : BackgroundService
                     Volatile.Write(ref enabled, false); UncoverLibraries();
                     SetError("stateUnavailable");
                     Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { StorageUnavailable = true, ErrorCode = error, RestartRequired = !ownership.CanRestart });
+                    storageOpened.TrySetResult();
                     string cause = StateFailure.Cause(ex).GetType().FullName ?? "Exception";
                     if (!logged.TryGetValue(cause, out long last) || timeProvider.GetElapsedTime(last) >= TimeSpan.FromHours(1))
                     { try { logger.LogError("[JellySee Notifications] State unavailable (stateUnavailable); exceptionType={ExceptionType}; hResult={HResult:X8}", cause, StateFailure.Cause(ex).HResult); } catch (Exception loggingError) when (loggingError is not OutOfMemoryException) { } logged[cause] = Mono; }
@@ -231,6 +233,8 @@ public sealed class NotificationService : BackgroundService
     }
     private async Task HeartbeatLoop(CancellationToken ct)
     {
+        try { await storageOpened.Task.WaitAsync(TimeSpan.FromSeconds(30), timeProvider, ct); }
+        catch (TimeoutException) { /* The supervisor must report a blocked open. */ }
         long? lastAttempt = null; string lastState = ""; int offset = 0;
         while (!ct.IsCancellationRequested)
         {
@@ -253,7 +257,7 @@ public sealed class NotificationService : BackgroundService
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (TooManyUsersException) { Volatile.Write(ref admins, new([], Mono, true, "tooManyUsers")); }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
-                    { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; Volatile.Write(ref admins, new([], Mono, false, cause)); diagnostics.Record(cause); }
+                    { string cause = ex is LibraryCallException ? "requiredCallTimeout" : "itemEvaluationFailed"; Volatile.Write(ref admins, admins with { ErrorCode = cause }); diagnostics.Record(cause); }
                     s = CurrentSnapshot();
                     string hash = Identity.Hash(config.Secret);
                     var bindings = s.Bindings.Where(b => b.SetupHash == hash).ToArray();
@@ -289,6 +293,7 @@ public sealed class NotificationService : BackgroundService
         var engine = new Engine(journal, lanes, Identity.ServerKey(host.SystemId));
         SetError(journal.RecoveredCorruption ? "stateRecovered" : "none");
         Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
+        storageOpened.TrySetResult();
         library.ItemAdded += Added; library.ItemRemoved += Removed; library.ItemUpdated += Updated;
         var reconciliation = new ReconcileQueue();
         Scan? scan = null;

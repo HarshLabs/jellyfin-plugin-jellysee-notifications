@@ -756,12 +756,64 @@ public sealed class ReliabilityTests
         await harness.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); blocked?.Dispose();
     }
 
+    [Fact] public async Task FirstHeartbeatWaitsForSuccessfulOpen()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        using var blocked = new ManualResetEventSlim(); int opens = 0;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
+            factory: (path, root, token, owner) =>
+            {
+                Interlocked.Increment(ref opens); blocked.Wait(token);
+                return new Journal(path, root, token, TimeSpan.FromSeconds(3), owner);
+            });
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Until(() => opens == 1);
+            clock.Advance(TimeSpan.FromSeconds(12)); blocked.Set();
+            await Pump(clock, () => h.Posts.Any(p => p.Route == "heartbeat"));
+            using var beat = JsonDocument.Parse(h.Posts.First(p => p.Route == "heartbeat").Body);
+            Assert.False(beat.RootElement.GetProperty("storageUnavailable").GetBoolean());
+        }
+        finally { blocked.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
+    [Fact] public async Task StuckLiveLaneRetainsVerifiedAdminsOnlyForThirtyMinutes()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        Seed(temp.Path, clock.GetUtcNow().ToUnixTimeSeconds());
+        var fake = new CompatFake { Libraries = [FixtureLibrary(0)] }; fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)) && h.Posts.Any(p => p.Route == "heartbeat"));
+            long verified = h.Service.Snapshot.AdminStamp;
+            fake.Block = release; fake.BlockedId = Id(1); fake.BlockOp = "get"; h.EmitUpdate(1);
+            await Pump(clock, () => fake.Entered != 0);
+            for (int i = 1; i <= 3; i++)
+            {
+                int seen = h.Posts.Count(p => p.Route == "heartbeat");
+                clock.Advance(TimeSpan.FromMinutes(11));
+                await Pump(clock, () => h.Posts.Count(p => p.Route == "heartbeat") > seen);
+                using var beat = JsonDocument.Parse(h.Posts.Last(p => p.Route == "heartbeat").Body);
+                Assert.True(beat.RootElement.GetProperty("requiredCallStuck").GetBoolean());
+                var hashes = beat.RootElement.GetProperty("adminUserHashes").EnumerateArray();
+                if (i < 3) Assert.Equal(UserHash, Assert.Single(hashes).GetString()); else Assert.Empty(hashes);
+                Assert.Equal(verified, h.Service.Snapshot.AdminStamp);
+            }
+        }
+        finally { release.Set(); await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task IndependentHeartbeatKeepsLeaseAndLastKnownCountersWhileWorkerCannotProgress()
     {
         using var temp = new TempDirectory(); var clock = new Clock(); using var blocked = new ManualResetEventSlim(); int opens = 0;
         using var h = new ServiceHarness(temp.Path, clock, new PluginConfiguration { Enabled = true, Secret = "fixture" }, factory: (path, root, token, owner) =>
         { Interlocked.Increment(ref opens); blocked.Wait(); return new Journal(path, root, token, TimeSpan.FromSeconds(1), owner); });
-        await h.Service.StartAsync(default); await Until(() => opens == 1 && h.Posts.Count != 0);
+        await h.Service.StartAsync(default); await Until(() => opens == 1);
+        clock.Advance(TimeSpan.FromSeconds(29)); await Task.Delay(25); Assert.Empty(h.Posts);
+        clock.Advance(TimeSpan.FromSeconds(1)); await Until(() => h.Posts.Count != 0);
         for (int i = 0; i < 4; i++) { clock.Advance(TimeSpan.FromMinutes(10)); await Until(() => h.Posts.Count >= i + 2); }
         var posts = h.Posts.ToArray(); Assert.All(posts, p => { using var j = JsonDocument.Parse(p.Body); Assert.Equal(3, j.RootElement.GetProperty("v").GetInt32()); Assert.Equal(1200, j.RootElement.GetProperty("leaseSeconds").GetInt32()); Assert.Equal(typeof(Plugin).Assembly.GetName().Version!.ToString(), j.RootElement.GetProperty("version").GetString()); });
         using var last = JsonDocument.Parse(posts[^1].Body); Assert.True(last.RootElement.GetProperty("progressAge").GetInt64() > 300);
