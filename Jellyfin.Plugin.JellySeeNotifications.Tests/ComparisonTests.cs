@@ -360,4 +360,30 @@ public sealed partial class ReliabilityTests
         using var restored = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
         Assert.Equal("recovery", Assert.Single(restored.State.Notices.Values, n => n.Id == Id(2)).Origin);
     }
+
+    [Fact] public async Task InventoryAlreadyInFlightCannotClassifyALaterImport()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock(); using var release = new ManualResetEventSlim();
+        var first = FixtureLibrary(0) with { Locations = [Identity.Hash("/one")], BaselineComplete = false };
+        var fake = new CompatFake { Libraries = [first], Roots = [new(Id(8), "/one")] };
+        fake.Add(1);
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake);
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            fake.BlockOp = "inventory"; fake.Block = release;
+            clock.Advance(TimeSpan.FromSeconds(121));
+            await Pump(clock, () => fake.Entered != 0);
+            fake.Libraries = [first with { Locations = [Identity.Hash("/one"), Identity.Hash("/two")] }];
+            fake.Roots = [new(Id(8), "/one"), new(Id(8), "/two")];
+            fake.Add(2); fake.Items[Id(2)].Path = "/two/old.mkv"; h.EmitAdd(2);
+            release.Set();
+            await Pump(clock, () => h.Service.Snapshot.IndexCount == 2);
+            await Tick(clock);
+        }
+        finally { release.Set(); await h.Service.StopAsync(default); }
+        using var j = new Journal(temp.Path, Path.GetDirectoryName(temp.Path)!, default, TimeSpan.FromSeconds(3), versioned: true);
+        Assert.Empty(j.State.RecoveryItems);
+    }
 }

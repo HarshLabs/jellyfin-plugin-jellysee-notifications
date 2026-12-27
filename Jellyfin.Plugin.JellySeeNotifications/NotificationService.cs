@@ -69,7 +69,7 @@ public sealed class NotificationService : BackgroundService
     private long Now { get { var anchor = Volatile.Read(ref utcAnchor); return anchor.Utc + (long)timeProvider.GetElapsedTime(anchor.Stamp).TotalSeconds; } }
     private long WallNow => timeProvider.GetUtcNow().ToUnixTimeSeconds();
     private long Mono => timeProvider.GetTimestamp();
-    private sealed record Signal(string Op, string Id, string? Type, string EventId, long At, string Setup, ImmutableHashSet<string> Coverage, long Sequence, string Origin, long ClockEpoch, string? UnresolvedPath, long InventoryVersion);
+    private sealed record Signal(string Op, string Id, string? Type, string EventId, long At, string Setup, ImmutableHashSet<string> Coverage, long Sequence, string Origin, long ClockEpoch, string? UnresolvedPath);
     private sealed record BindWork(Binding Binding, TaskCompletionSource<bool> Completion, long Sequence);
 
     public NotificationService(ILibraryManager library, IJellyfinCompat compat, IServerApplicationHost host, RelayClient relay, ILogger<NotificationService> logger, ITaskManager tasks)
@@ -108,7 +108,6 @@ public sealed class NotificationService : BackgroundService
     }
     private readonly HashSet<string> dirtyLibraries = new(StringComparer.Ordinal);
     private bool inventoryChanged;
-    private long inventoryVersion;
     private readonly HashSet<LibraryRoot> importing = [];
     private readonly Dictionary<string, long> importChanges = new(StringComparer.Ordinal);
     private void RefreshEnded(object? sender, TaskCompletionEventArgs args)
@@ -181,7 +180,7 @@ public sealed class NotificationService : BackgroundService
                 signalledAdds[id] = signalledAdds.GetValueOrDefault(id) + 1;
             }
             var signal = new Signal(op, id, type, Identity.EventId(), Now, Volatile.Read(ref setupHash), covered,
-                ++signalSequence, origin, clockEpoch, unresolved, inventoryVersion);
+                ++signalSequence, origin, clockEpoch, unresolved);
             if (!channel.Writer.TryWrite(signal)) CompleteSignal(signal);
         }
     }
@@ -420,6 +419,8 @@ public sealed class NotificationService : BackgroundService
         long? oldestStamp = null, uncoveredStamp = Mono, rosterFailure = null;
         string? oldestId = null;
         int emptyPolls = 0;
+        long inventoryThrough = 0;
+        long? inventoryStartedThrough = null;
         bool readyRequested = false, inventoryComplete = false;
         HashSet<string> readingUpdates = new(StringComparer.Ordinal);
         bool Due(long? at, double seconds) => at is null || timeProvider.GetElapsedTime(at.Value).TotalSeconds >= seconds;
@@ -465,7 +466,7 @@ public sealed class NotificationService : BackgroundService
                 lock (coverageGate) { Volatile.Write(ref utcAnchor, new(corrected, Mono)); clockEpoch++; UncoverLibraries(); }
                 now = corrected;
                 PersistClockCorrection(journal);
-                lanes.NewSession(); engine.InvalidateAudienceCursors(); scan = null; inventoryComplete = false; inventoryAt = null;
+                lanes.NewSession(); inventoryStartedThrough = null; engine.InvalidateAudienceCursors(); scan = null; inventoryComplete = false; inventoryAt = null;
                 Uncover("reconcileFailed"); reconcileAt = null;
             }
             if (stamp != configStamp)
@@ -519,7 +520,7 @@ public sealed class NotificationService : BackgroundService
                         {
                             lock (coverageGate)
                             {
-                                if (signal.InventoryVersion == inventoryVersion)
+                                if (signal.Sequence > inventoryThrough)
                                 { pendingSignals.Enqueue(signal); retry = true; continue; }
                                 if (DuringImport(MatchingRoots(path).ToArray())) continue;
                             }
@@ -551,7 +552,7 @@ public sealed class NotificationService : BackgroundService
             {
                 lock (coverageGate)
                 {
-                    if (inventoryChanged) { inventoryAt = null; inventoryChanged = false; }
+                    if (inventoryChanged) inventoryAt = null;
                     foreach (string id in dirtyLibraries) reconciliation.Request(id);
                     dirtyLibraries.Clear();
                     // A second event during a read invalidates that sample too.
@@ -587,19 +588,29 @@ public sealed class NotificationService : BackgroundService
                 {
                     try
                     {
+                        if (inventoryStartedThrough == null)
+                        {
+                            lock (coverageGate)
+                            {
+                                inventoryChanged = false;
+                                inventoryStartedThrough = signalSequence;
+                            }
+                        }
                         var view = lanes.Inventory();
+                        long through = inventoryStartedThrough.Value;
+                        inventoryStartedThrough = null;
                         var poll = InventoryRules.Evaluate(journal.State.Libraries.Values.ToArray(), view.Libraries, true, emptyPolls);
                         emptyPolls = poll.EmptyPolls;
                         if (poll.Complete)
                         {
                             lock (coverageGate)
                             {
-                                inventoryVersion++;
+                                inventoryThrough = through;
                                 libraryRoots = view.Roots.Where(r => poll.Current.Any(l => l.Id == r.Id)).ToImmutableArray();
                                 foreach (var old in journal.State.Libraries.Values)
                                 {
                                     var next = poll.Current.FirstOrDefault(l => l.Id == old.Id);
-                                    if (next != null && old.Locations.SequenceEqual(next.Locations)) continue;
+                                    if (next != null && old.DirectoryKey == next.DirectoryKey && old.Locations.SequenceEqual(next.Locations)) continue;
                                     UncoverLibraries(old.Id);
                                     baselineProgress.Remove(old.Id);
                                     importChanges.Remove(old.Id);
@@ -628,10 +639,10 @@ public sealed class NotificationService : BackgroundService
                         inventoryAt = Mono;
                     }
                     catch (LibraryPendingException) { }
-                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { emptyPolls = 0; inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
+                    catch (Exception ex) when (ex is not (StatePersistenceException or OutOfMemoryException or OperationCanceledException)) { inventoryStartedThrough = null; emptyPolls = 0; inventoryComplete = false; Uncover("inventoryIncomplete"); inventoryAt = Mono; }
                 }
                 if (Due(reconcileAt, 900)) { reconciliation.Request(); reconcileAt = Mono; }
-                bool inventoryPending = Due(inventoryAt, 120);
+                bool inventoryPending = Due(inventoryAt, 120) || Volatile.Read(ref inventoryChanged);
                 if (!inventoryPending && scan is null && !lanes.Stuck && Due(libraryAt, 5) && reconciliation.Next(journal.State.Libraries.Values) is { } folder)
                 {
                     long changes;
@@ -699,8 +710,8 @@ public sealed class NotificationService : BackgroundService
                                     importing.RemoveWhere(r => r.Id == scan.Library.Id);
                                 }
                             }
-                            if (journal.State.Libraries.TryGetValue(scan.Library.DirectoryKey, out var current))
-                                journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
+                            var current = journal.State.Libraries[scan.Library.DirectoryKey];
+                            journal.Commit(new Change { Kind = "library", Library = current with { BaselineComplete = true, CoveredUntil = now } });
                             if (!TryCover(scan.Library.Id, scan.Epoch)) reconciliation.Request();
                             scan = null;
                             if (inventoryComplete && !lanes.Stuck && error is "libraryStalled" or "requiredCallTimeout" or "reconcileFailed" or "inventoryIncomplete" or "channelDropped") SetError("none");
