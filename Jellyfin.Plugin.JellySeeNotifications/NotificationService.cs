@@ -98,7 +98,7 @@ public sealed class NotificationService : BackgroundService
         string serverKey = Identity.ServerKey(host.SystemId);
         if (compat is JellyfinCompat adapter)
             adapter.AdminRevoked = id => ImmutableInterlocked.Update(ref admins,
-                static (a, hash) => a with { Hashes = a.Hashes.Remove(hash) }, Identity.UserHash(serverKey, id));
+                static (a, hash) => a.Hashes.Contains(hash) ? a with { Hashes = a.Hashes.Remove(hash) } : a, Identity.UserHash(serverKey, id));
         lanes = new(compat, serverKey, this.timeProvider, tasks);
         relayHealth = new(this.timeProvider);
         limiter = new(this.timeProvider); diagnostics = new(statePaths, this.timeProvider);
@@ -705,6 +705,13 @@ public sealed class NotificationService : BackgroundService
                                 {
                                     var next = poll.Current.FirstOrDefault(l => l.Id == old.Id);
                                     if (next != null && old.DirectoryKey == next.DirectoryKey && old.Locations.SequenceEqual(next.Locations)) continue;
+                                    // A unique directory rename keeps the same first pass, including a pending failure.
+                                    if (next is { BaselineComplete: false } && !old.BaselineComplete &&
+                                        old.Locations.SequenceEqual(next.Locations) && !poll.Removed.Contains(old))
+                                    {
+                                        if (scan?.Library.Id == old.Id) scan.Library = next;
+                                        continue;
+                                    }
                                     UncoverLibraries(old.Id);
                                     baselines.Remove(old.Id);
                                     importing.RemoveWhere(r => r.Id == old.Id);
@@ -839,8 +846,7 @@ public sealed class NotificationService : BackgroundService
                     catch (LibraryPendingException) { }
                     catch (Exception ex) when (engine.LookupFailed(ex))
                     {
-                        if (scan is { Library.BaselineComplete: false } failed &&
-                            journal.State.Libraries.GetValueOrDefault(failed.Library.DirectoryKey)?.Id == failed.Library.Id)
+                        if (scan is { Library.BaselineComplete: false } failed)
                             failedBaselines.Add(failed.Library.Id);
                         Uncover(ex is LibraryCallException ? "requiredCallTimeout" : "reconcileFailed", scan?.Library.Id);
                         scan = null;
@@ -1249,7 +1255,7 @@ public sealed class NotificationService : BackgroundService
     {
         public long ImportVersion { get; } = importVersion;
         public string PassId { get; } = Identity.EventId();
-        public Library Library { get; } = library;
+        public Library Library { get; set; } = library;
         public string[]? Candidates { get; private set; }
         public int MissingStart { get; private set; }
         public bool Empty { get; private set; }

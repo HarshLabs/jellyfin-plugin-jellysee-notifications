@@ -75,11 +75,10 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
     private void UserUpdated(object? sender, Jellyfin.Data.Events.GenericEventArgs<User> args)
     {
         ResetRoster();
-        try
-        {
-            if (args?.Argument is { } user && !EnabledAdmin(user)) AdminRevoked?.Invoke(user.Id);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { /* Never interrupt Jellyfin's update. */ }
+        if (args?.Argument is not { } user) return;
+        try { if (EnabledAdmin(user)) return; }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { /* An unverifiable grant cannot be retained. */ }
+        AdminRevoked?.Invoke(user.Id);
     }
     internal void ResetRoster() => Interlocked.Increment(ref generation);
     // Only the ID table can use a timed sample. Policy changes need not raise an event.
