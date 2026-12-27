@@ -2,17 +2,21 @@
 
 ## 1.1.2.0
 
-- Restore user lookups across Jellyfin 10.11, including the change in
-  10.11.9. Use 1.1.2.0 for Jellyfin 10.11 and 1.1.2.1 for Jellyfin 12.
-- Check new titles against current permissions. Titles waiting together
-  share one user lookup. Finished item reads no longer block that lookup.
-- Report an invalid relay address immediately. Clear a configuration
-  error after a successful event submission.
-- Administrators can be warned about persistent lookup failures, a
-  Jellyfin hang or lost relay contact. Keep the last verified administrator
-  list for up to an hour if Jellyfin stops answering.
-- One damaged title does not count as an outage. An overdue addition
-  affects local health after twenty minutes without triggering a warning.
+- Send alerts again on Jellyfin 10.11.9 and later. Jellyfin renamed the call
+  that lists users, so 1.1.1 loaded there, sent nothing and still reported
+  healthy.
+- Load on Jellyfin 10.11.0 to 10.11.7, where 1.1.1 was marked NotSupported.
+- Report healthy only while alerts can be sent. Failing user or access
+  lookups, a rejected setup password, lost relay contact, an invalid relay
+  address and an addition that is overdue by twenty minutes now show.
+- Warn administrators when lookups keep failing, Jellyfin hangs or relay
+  contact is lost. The last verified administrator list is kept for up to an
+  hour, so the warning still has recipients.
+- Do not count one damaged title, one missed contact or a long first indexing
+  that is progressing as an outage.
+- Keep sending during large imports. Titles waiting together share one user
+  lookup, and finished item reads no longer block it.
+- Jellyfin 10.11 uses 1.1.2.0; Jellyfin 12 uses 1.1.2.1.
 
 ## 1.1.1.0
 
