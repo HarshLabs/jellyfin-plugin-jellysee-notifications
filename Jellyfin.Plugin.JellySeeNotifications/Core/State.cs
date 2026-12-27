@@ -273,6 +273,22 @@ public sealed class State
     }
     private static bool Digest(string? d) => d is null || d.Length == 16 && d.All(Uri.IsHexDigit);
     private static string RequireId(string? id) => Identity.IsId(id) ? id! : throw new InvalidDataException();
+    // Called only at the atomic snapshot boundary. FirstSeenAt, outage identity
+    // and acknowledgement times are observations, not scheduling deadlines.
+    internal void RebaseClock(string id, long delta)
+    {
+        long Shift(long at) => Math.Max(0, at + delta);
+        Health = Health with { ClockCorrectionId = id, QuietThroughSeq = Math.Max(Health.QuietThroughSeq, Seq) };
+        foreach (var (key, n) in Notices)
+            Notices[key] = n with { QueuedAt = Shift(n.QueuedAt), ReadyAt = Shift(n.ReadyAt),
+                HoldUntil = n.HoldUntil == 0 ? 0 : Shift(n.HoldUntil), At = 0 };
+        foreach (var (key, tomb) in Tombstones) Tombstones[key] = tomb with { At = Shift(tomb.At) };
+        foreach (var (key, add) in Additions) Additions[key] = add with { At = Shift(add.At) };
+        foreach (var (key, r) in Recoveries) Recoveries[key] = r with { CutoffAt = Shift(r.CutoffAt) };
+        foreach (var (key, l) in Libraries)
+            if (l.CoveredUntil > 0) Libraries[key] = l with { CoveredUntil = Shift(l.CoveredUntil) };
+    }
+
     public IEnumerable<Change> Snapshot()
     {
         foreach (var proof in Coverages.Values) yield return new() { Kind = "coverage", Coverage = proof };
@@ -293,7 +309,7 @@ public static class Rules
 {
     public const int MoveWindow = 600;
     public static ILookup<(string? Id, string Setup), Notice> PendingReadds(IEnumerable<Notice> notices, IReadOnlyDictionary<string, Title> index) => notices.Where(a => a.Stage == "pendingAdd" && !index.ContainsKey(a.Id!)).ToLookup(a => (a.Id, a.SetupHash));
-    public static bool AwaitingReadd(Notice removal, ILookup<(string? Id, string Setup), Notice> pending) => pending[(removal.Id, removal.SetupHash)].Any(a => a.QueuedAt >= removal.FirstSeenAt && a.QueuedAt - removal.FirstSeenAt < MoveWindow);
+    public static bool AwaitingReadd(Notice removal, ILookup<(string? Id, string Setup), Notice> pending) => pending[(removal.Id, removal.SetupHash)].Any(a => a.QueuedAt >= removal.QueuedAt && a.QueuedAt - removal.QueuedAt < MoveWindow);
     public static bool Audible(Notice n, long now) => n.Origin == "live" && !n.Quiet && now - n.FirstSeenAt <= 1800 && n.FirstSeenAt <= now + 120;
     public static bool Ready(string type, bool providers, bool refreshed, long queuedAt, long now) =>
         now - queuedAt >= 900 || refreshed && (type is "Book" or "AudioBook" || providers);
@@ -302,7 +318,7 @@ public static class Rules
     public static bool AudienceExpired(Notice n, long now) => now - n.QueuedAt >= 1800;
     public static bool Upgrade(Notice removal, Addition add) => removal.Id != add.Id && removal.Type == add.Type &&
         !string.IsNullOrEmpty(removal.ProviderDigest) && removal.ProviderDigest == add.ProviderDigest &&
-        Math.Abs(removal.FirstSeenAt - add.At) <= MoveWindow && removal.SetupHash == add.SetupHash;
+        Math.Abs(removal.QueuedAt - add.At) <= MoveWindow && removal.SetupHash == add.SetupHash;
     public static bool Bulk(IEnumerable<Notice> removals, string folder) => removals.Count(n => n.Op == "rm" && n.Folders.Contains(folder)) > 200;
 }
 

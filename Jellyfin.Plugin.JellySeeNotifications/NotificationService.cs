@@ -71,12 +71,12 @@ public sealed class NotificationService : BackgroundService
     private sealed record UtcAnchor(long Utc, long Stamp);
     private UtcAnchor utcAnchor;
     private long clockEpoch;
-    private sealed record ClockCorrection(string Id, long Fence, Dictionary<string, (string Id, long Cutoff)> Recoveries);
+    private sealed record ClockCorrection(string Id, long Delta);
     private ClockCorrection? pendingClockCorrection;
     private long Now { get { var anchor = Volatile.Read(ref utcAnchor); return anchor.Utc + (long)timeProvider.GetElapsedTime(anchor.Stamp).TotalSeconds; } }
     private long WallNow => timeProvider.GetUtcNow().ToUnixTimeSeconds();
     private long Mono => timeProvider.GetTimestamp();
-    private sealed record Signal(string Op, string Id, string? Type, string EventId, long At, string Setup, ImmutableHashSet<string> Coverage, long Sequence, string Origin, long ClockEpoch, string? UnresolvedPath);
+    private sealed record Signal(string Op, string Id, string? Type, string EventId, long At, string Setup, ImmutableHashSet<string> Coverage, long Sequence, string Origin, long ClockEpoch, long Received, string? UnresolvedPath);
     private sealed record BindWork(Binding Binding, TaskCompletionSource<bool> Completion, long Sequence);
 
     public NotificationService(ILibraryManager library, IJellyfinCompat compat, IServerApplicationHost host, RelayClient relay, ILogger<NotificationService> logger, ITaskManager tasks)
@@ -211,7 +211,7 @@ public sealed class NotificationService : BackgroundService
                 signalledAdds[id] = signalledAdds.GetValueOrDefault(id) + 1;
             }
             var signal = new Signal(op, id, type, Identity.EventId(), Now, Volatile.Read(ref setupHash), covered,
-                ++signalSequence, origin, clockEpoch, unresolved);
+                ++signalSequence, origin, clockEpoch, Mono, unresolved);
             if (!channel.Writer.TryWrite(signal)) CompleteSignal(signal);
         }
     }
@@ -393,11 +393,10 @@ public sealed class NotificationService : BackgroundService
         if (pendingClockCorrection is not { } correction) return;
         if (journal.State.Health.ClockCorrectionId != correction.Id)
         {
-            List<Change> changes = [new() { Kind = "health", Health = journal.State.Health with { QuietThroughSeq = Math.Max(correction.Fence, journal.State.Health.QuietThroughSeq), ClockCorrectionId = correction.Id } }];
-            foreach (var pair in correction.Recoveries)
-                if (journal.State.Recoveries.TryGetValue(pair.Key, out var recovery) && recovery.Id == pair.Value.Id)
-                    changes.Add(new() { Kind = "recovery", Recovery = recovery with { CutoffAt = pair.Value.Cutoff } });
-            journal.Commit(changes.ToArray());
+            // Publishing all deadlines with the fence in a single v6 snapshot
+            // prevents a crash from applying a partial or double correction.
+            journal.State.RebaseClock(correction.Id, correction.Delta);
+            journal.Compact();
         }
         pendingClockCorrection = null;
     }
@@ -507,7 +506,7 @@ public sealed class NotificationService : BackgroundService
             if (Math.Abs(WallNow - now) > 120)
             {
                 long corrected = WallNow, delta = corrected - now;
-                pendingClockCorrection = new(Identity.EventId(), journal.State.Seq, journal.State.Recoveries.ToDictionary(p => p.Key, p => (p.Value.Id, Math.Max(0, p.Value.CutoffAt + delta))));
+                pendingClockCorrection = new(Identity.EventId(), delta);
                 lock (coverageGate) { Volatile.Write(ref utcAnchor, new(corrected, Mono)); clockEpoch++; UncoverLibraries(); }
                 now = corrected;
                 PersistClockCorrection(journal);
@@ -560,6 +559,8 @@ public sealed class NotificationService : BackgroundService
                 try
                 {
                     string origin = signal.Origin;
+                    bool correctedSignal = signal.ClockEpoch != Interlocked.Read(ref clockEpoch);
+                    long receivedAt = correctedSignal ? Math.Max(0, now - (long)timeProvider.GetElapsedTime(signal.Received).TotalSeconds) : signal.At;
                     if (signal.Op == "add")
                     {
                         if (signal.UnresolvedPath is { } path)
@@ -574,8 +575,8 @@ public sealed class NotificationService : BackgroundService
                         if (journal.State.Notices.Values.Any(n => n.Op == "add" && n.Id == signal.Id && n.Life == engine.Life(signal.Id))) continue;
                         // Admit before any metadata call. AdvanceAdds owns evaluation and replay.
                         lanes.Invalidate(signal.Id);
-                        if (!engine.QueueAdd(signal.Id, signal.Type!, signal.EventId, signal.At, signal.Setup, origin,
-                            signal.ClockEpoch != Interlocked.Read(ref clockEpoch), signal.Coverage.Order(StringComparer.Ordinal).ToArray()))
+                        if (!engine.QueueAdd(signal.Id, signal.Type!, signal.EventId, receivedAt, signal.Setup, origin,
+                            correctedSignal, signal.Coverage.Order(StringComparer.Ordinal).ToArray()))
                         { Uncover("channelDropped"); reconcileAt = null; scan = null; }
                         else scan?.Known.Add(signal.Id);
                         readyRequested = true;
@@ -585,7 +586,7 @@ public sealed class NotificationService : BackgroundService
                         removedThrough[signal.Id] = signal.Sequence; lanes.Invalidate(signal.Id); readingUpdates.Remove(signal.Id);
                         var removedFolders = journal.State.Index.TryGetValue(signal.Id, out var title) ? title.Folders : engine.HeldRemoval(signal.Id, signal.Setup)?.Folders;
                         if (removedFolders is null || removedFolders.Length == 0 || !removedFolders.All(signal.Coverage.Contains)) origin = "recovery";
-                        engine.Remove(signal.Id, signal.EventId, signal.At, signal.Setup, origin, signal.ClockEpoch != Interlocked.Read(ref clockEpoch)); scan?.Known.Remove(signal.Id);
+                        engine.Remove(signal.Id, signal.EventId, receivedAt, signal.Setup, origin, correctedSignal); scan?.Known.Remove(signal.Id);
                     }
                 }
                 catch (LibraryPendingException) { pendingSignals.Enqueue(signal); retry = true; }

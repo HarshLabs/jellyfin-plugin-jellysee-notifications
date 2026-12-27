@@ -310,7 +310,7 @@ public sealed class Engine
                 if (!State.Additions.ContainsKey(n.Id!) && State.Additions.Count >= State.Capacity)
                     journal.Commit(new Change() { Kind = "unaddition", Key = State.Additions.Values.MinBy(a => a.At)!.Id });
                 // Discovery time is the occurrence time, even when metadata took minutes.
-                var fingerprint = new Addition(n.Id!, description.Type, description.Folders, n.Quiet && !n.Folded ? null : description.ProviderDigest, n.FirstSeenAt, n.SetupHash);
+                var fingerprint = new Addition(n.Id!, description.Type, description.Folders, n.Quiet && !n.Folded ? null : description.ProviderDigest, n.EnqueuedSeq <= State.Health.QuietThroughSeq ? n.QueuedAt : n.FirstSeenAt, n.SetupHash);
                 if (!State.Additions.TryGetValue(n.Id!, out var previous) || previous.At != fingerprint.At || previous.SetupHash != fingerprint.SetupHash ||
                     previous.Type != fingerprint.Type || previous.ProviderDigest != fingerprint.ProviderDigest || !previous.Folders.SequenceEqual(fingerprint.Folders))
                     journal.Commit(new Change() { Kind = "addition", Addition = fingerprint });
@@ -342,7 +342,7 @@ public sealed class Engine
                 // Keep removal metadata until the replacement is actually indexed: a second remove
                 // while metadata is pending must still have a removal to deliver.
                 if (State.Index.ContainsKey(n.Id!))
-                    foreach (var held in State.Notices.Values.Where(r => r.Op == "rm" && r.Stage == "pendingRemove" && r.Id == n.Id && r.SetupHash == n.SetupHash && n.QueuedAt >= r.FirstSeenAt && n.QueuedAt - r.FirstSeenAt < Rules.MoveWindow).ToArray())
+                    foreach (var held in State.Notices.Values.Where(r => r.Op == "rm" && r.Stage == "pendingRemove" && r.Id == n.Id && r.SetupHash == n.SetupHash && n.QueuedAt >= r.QueuedAt && n.QueuedAt - r.QueuedAt < Rules.MoveWindow).ToArray())
                     {
                         var departed = held.Folders.Except(description.Folders).ToArray();
                         if (departed.Length == 0) Retire(held.EventId);
