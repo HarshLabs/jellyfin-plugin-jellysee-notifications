@@ -47,6 +47,7 @@ internal sealed class RelayHealth(TimeProvider clock)
     private readonly Dictionary<string, string> failures = new();
     private string setup = "";
     private int rejections;
+    private bool repeatedFailure;
     private long? lastSuccess, firstFailure;
 
     internal bool Record(string hash, string route, SendResult result)
@@ -55,15 +56,16 @@ internal sealed class RelayHealth(TimeProvider clock)
         {
             if (hash != setup)
             {
-                setup = hash; failures.Clear(); rejections = 0; lastSuccess = firstFailure = null;
+                setup = hash; failures.Clear(); rejections = 0; repeatedFailure = false; lastSuccess = firstFailure = null;
             }
             rejections = result.ErrorCode == "unauthorized" ? Math.Min(2, rejections + 1) : 0;
             if (result.Success)
             {
-                lastSuccess = clock.GetTimestamp(); firstFailure = null;
+                lastSuccess = clock.GetTimestamp(); firstFailure = null; repeatedFailure = false;
                 failures.Remove(route);
                 return false;
             }
+            repeatedFailure = firstFailure.HasValue;
             firstFailure ??= clock.GetTimestamp();
             bool changed = failures.GetValueOrDefault(route) != result.ErrorCode;
             failures[route] = result.ErrorCode;
@@ -76,7 +78,7 @@ internal sealed class RelayHealth(TimeProvider clock)
         lock (failures)
         {
             if (setup != snapshot.SetupHash || failures.Count == 0) return snapshot;
-            bool failed = rejections >= 2 || firstFailure != null && Heartbeat.Age(clock, lastSuccess ?? firstFailure) >= 900;
+            bool failed = rejections >= 2 || repeatedFailure && Heartbeat.Age(clock, lastSuccess ?? firstFailure) >= 900;
             string cause = failures.ContainsValue("unauthorized") ? "unauthorized" : failures.Values.First();
             return snapshot with { RelayFailed = failed, ErrorCode = snapshot.ErrorCode == "none" ? cause : snapshot.ErrorCode };
         }

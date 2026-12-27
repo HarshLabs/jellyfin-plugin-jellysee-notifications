@@ -836,6 +836,37 @@ public sealed class ReliabilityTests
         finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
     }
 
+    [Fact] public async Task SingleMissedHeartbeatKeepsHealthUntilAnotherExchangeFails()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        int attempts = 0;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
+            send: (request, _) => ++attempts is 1 or 4 ? Task.FromResult(ApprovalResponse(request)) : throw new HttpRequestException());
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Posts.Count == 1 && h.Service.Health().Health == "healthy");
+            async Task MissOneHeartbeat()
+            {
+                int before = h.Posts.Count;
+                clock.Advance(TimeSpan.FromMinutes(10));
+                await Pump(clock, () => h.Service.Snapshot.ErrorCode == "relayUnreachable");
+                clock.Advance(TimeSpan.FromMinutes(5));
+                await Pump(clock, () => h.Service.Snapshot.ProgressStamp == clock.GetTimestamp());
+                Assert.Equal(before + 1, h.Posts.Count);
+                Assert.Equal("healthy", h.Service.Health().Health);
+            }
+            await MissOneHeartbeat();
+            clock.Advance(TimeSpan.FromMinutes(5));
+            await Pump(clock, () => h.Service.Snapshot.RelayFailed);
+            Assert.Equal("not", h.Service.Health().Health);
+            clock.Advance(TimeSpan.FromMinutes(10));
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "none" && h.Service.Health().Health == "healthy");
+            await MissOneHeartbeat();
+        }
+        finally { await h.Service.StopAsync(default).WaitAsync(TimeSpan.FromSeconds(4)); }
+    }
+
     [Fact] public async Task SuccessfulHeartbeatCannotClearBindingFailure()
     {
         using var temp = new TempDirectory(); var clock = new Clock();
