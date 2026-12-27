@@ -48,6 +48,7 @@ public sealed class NotificationService : BackgroundService
     {
         if (hash == Identity.Hash(configuration().Secret) && relayHealth.Record(hash, route, result))
             diagnostics.Record(result.ErrorCode);
+        ObserveHealth(configuration(), CurrentSnapshot());
     }
     private readonly Channel<Signal> channel;
     private readonly Channel<BindWork> bindQueue = Channel.CreateBounded<BindWork>(64);
@@ -296,7 +297,39 @@ public sealed class NotificationService : BackgroundService
         var config = configuration(); var s = CurrentSnapshot();
         return new(config.Active && config.RelayOrigin == RelayClient.Origin && s.SetupHash == Identity.Hash(config.Secret) && Heartbeat.Healthy(s, timeProvider, lanes.Stuck) ? "healthy" : "not", Identity.Hash(config.Secret));
     }
-    public object Diagnostics() => new { status = Snapshot, health = Health().Health, causes = diagnostics.Read() };
+    private readonly Lock statusGate = new();
+    private long? notWorkingSince;
+    private string observedSetup = "";
+
+    private long? ObserveHealth(PluginConfiguration config, RuntimeSnapshot status)
+    {
+        lock (statusGate)
+        {
+            if (observedSetup != status.SetupHash) { observedSetup = status.SetupHash; notWorkingSince = null; }
+            if (!config.Active || config.RelayOrigin == RelayClient.Origin && Heartbeat.Healthy(status, timeProvider, lanes.Stuck))
+                return notWorkingSince = null;
+            return notWorkingSince ??= WallNow;
+        }
+    }
+
+    public object Diagnostics()
+    {
+        var config = configuration();
+        var status = Snapshot;
+        string hash = Identity.Hash(config.Secret);
+        return new
+        {
+            status, health = Health().Health, causes = diagnostics.Read(),
+            lastContact = relayHealth.LastContact(hash),
+            notWorkingSince = ObserveHealth(config, status),
+            pendingCount = status.PendingCount,
+            readyAge = Heartbeat.Age(timeProvider, status.OldestReadyStamp),
+            additionAge = Heartbeat.Age(timeProvider, status.OldestAdditionStamp),
+            newerState = status.NewerState, readFailed = config.ReadFailed,
+            applying = status.SetupHash != hash && !status.StorageUnavailable,
+            stalled = lanes.Stalled
+        };
+    }
     public async Task<bool> Bind(string registration, string profile, string userHash, CancellationToken ct)
     {
         var config = configuration();
@@ -337,8 +370,9 @@ public sealed class NotificationService : BackgroundService
                     if (ct.IsCancellationRequested) break;
                     Volatile.Write(ref enabled, false); UncoverLibraries();
                     SetError("stateUnavailable");
-                    Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { StorageUnavailable = true, ErrorCode = error, RestartRequired = !ownership.CanRestart });
+                    Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { StorageUnavailable = true, NewerState = ex is NewerStateException, ErrorCode = error, RestartRequired = !ownership.CanRestart });
                     storageOpened.TrySetResult();
+                    ObserveHealth(configuration(), CurrentSnapshot());
                     string cause = StateFailure.Cause(ex).GetType().FullName ?? "Exception";
                     if (!logged.TryGetValue(cause, out long last) || timeProvider.GetElapsedTime(last) >= TimeSpan.FromHours(1))
                     { try { logger.LogError("[JellySee Notifications] State unavailable (stateUnavailable); exceptionType={ExceptionType}; hResult={HResult:X8}", cause, StateFailure.Cause(ex).HResult); } catch (Exception loggingError) when (loggingError is not OutOfMemoryException) { } logged[cause] = Mono; }
@@ -441,7 +475,7 @@ public sealed class NotificationService : BackgroundService
         lock (coverageGate) checking.Clear();
         var engine = new Engine(journal, lanes, Identity.ServerKey(host.SystemId), timeProvider, ct);
         SetError(journal.RecoveredCorruption || error is "stateUnavailable" or "restartRequired" ? "stateRecovered" : "none");
-        Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
+        Volatile.Write(ref snapshot, Volatile.Read(ref snapshot) with { BootId = Identity.EventId(), NewerState = false, RestartRequired = false, StorageUnavailable = false, ErrorCode = error, UncoveredStamp = Mono, OutboxDepth = journal.State.Notices.Values.Count(n => n.Stage == "outbox"), IndexCount = journal.State.Index.Count, Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, Bindings = journal.State.Bindings.Values.ToImmutableArray() });
         storageOpened.TrySetResult();
         lock (coverageGate) { libraryRoots = []; importing.Clear(); baselines.Clear(); }
         if (tasks != null) { tasks.TaskExecuting += RefreshStarted; tasks.TaskCompleted += RefreshEnded; }
@@ -1112,9 +1146,10 @@ public sealed class NotificationService : BackgroundService
             if (cause is "none" or "itemEvaluationFailed")
                 cause = rosterFailure != null ? "adapterUnavailable" : engine.HasEvaluationFailures ? "itemEvaluationFailed" : "none";
             var before = Volatile.Read(ref snapshot);
-            Volatile.Write(ref snapshot, before with { SetupHash = setupHash, ProgressStamp = Mono, ErrorCode = cause, RequiredFailureStamp = requiredFailure, OldestAdditionStamp = additionStamp, StorageUnavailable = false, RestartRequired = false, OutboxDepth = outbox, OldestReadyStamp = oldestStamp, UncoveredStamp = uncoveredStamp,
+            Volatile.Write(ref snapshot, before with { SetupHash = setupHash, ProgressStamp = Mono, ErrorCode = cause, RequiredFailureStamp = requiredFailure, OldestAdditionStamp = additionStamp, StorageUnavailable = false, RestartRequired = false, PendingCount = journal.State.Notices.Count - outbox, OutboxDepth = outbox, OldestReadyStamp = oldestStamp, UncoveredStamp = uncoveredStamp,
                 Dropped = journal.State.Health.Dropped - journal.State.Health.ReportedDropped, DroppedTotal = journal.State.Health.Dropped, LastAckAt = journal.State.Health.LastAckAt, IndexFull = journal.State.Health.IndexFull, TooManyUsers = tooManyUsers, IndexCount = journal.State.Index.Count, StateBytes = journal.DiskBytes,
                 BaselineLibrariesRemaining = journal.State.Libraries.Values.Count(l => !l.BaselineComplete), Bindings = journal.State.Bindings.Values.ToImmutableArray() });
+            ObserveHealth(config, CurrentSnapshot());
             journal.MaybeCompact(); healthy();
         }, SetError, ct, (pause, token) => Task.Delay((lanes.Pending || scan is { Candidates: not null, Batch: null } && !lanes.Stuck) && pause == TimeSpan.FromSeconds(1) ? TimeSpan.FromMilliseconds(25) : pause, timeProvider, token));
     }

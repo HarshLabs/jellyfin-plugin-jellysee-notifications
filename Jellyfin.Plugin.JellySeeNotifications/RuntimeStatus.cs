@@ -19,6 +19,8 @@ internal sealed record RuntimeSnapshot
     public long? UncoveredStamp { get; init; }
     public bool StorageUnavailable { get; init; } = true;
     public bool RestartRequired { get; init; }
+    internal int PendingCount { get; init; }
+    internal bool NewerState { get; init; }
     public int OutboxDepth { get; init; }
     public long Dropped { get; init; }
     public long DroppedTotal { get; init; }
@@ -48,7 +50,7 @@ internal sealed class RelayHealth(TimeProvider clock)
     private string setup = "";
     private int rejections;
     private bool repeatedFailure;
-    private long? lastSuccess, firstFailure;
+    private long? lastSuccess, firstFailure, lastContact;
 
     internal bool Record(string hash, string route, SendResult result)
     {
@@ -56,11 +58,11 @@ internal sealed class RelayHealth(TimeProvider clock)
         {
             if (hash != setup)
             {
-                setup = hash; failures.Clear(); rejections = 0; repeatedFailure = false; lastSuccess = firstFailure = null;
+                setup = hash; failures.Clear(); rejections = 0; repeatedFailure = false; lastSuccess = firstFailure = lastContact = null;
             }
             if (result.Success)
             {
-                rejections = 0; lastSuccess = clock.GetTimestamp(); firstFailure = null; repeatedFailure = false;
+                rejections = 0; lastSuccess = clock.GetTimestamp(); lastContact = clock.GetUtcNow().ToUnixTimeSeconds(); firstFailure = null; repeatedFailure = false;
                 failures.Remove(route);
                 return false;
             }
@@ -71,6 +73,11 @@ internal sealed class RelayHealth(TimeProvider clock)
             failures[route] = result.ErrorCode;
             return changed;
         }
+    }
+
+    internal long? LastContact(string hash)
+    {
+        lock (failures) return hash == setup ? lastContact : null;
     }
 
     internal RuntimeSnapshot Apply(RuntimeSnapshot snapshot)

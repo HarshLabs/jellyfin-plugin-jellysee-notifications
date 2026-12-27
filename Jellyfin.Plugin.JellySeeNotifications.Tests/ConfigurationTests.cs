@@ -116,6 +116,36 @@ public sealed partial class ReliabilityTests
         Assert.Equal("prior", File.ReadAllText(plugin.ConfigurationFilePath));
     }
 
+    [Fact] public async Task DiagnosticsDateFailureAndShowLastSuccessfulContact()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        bool reject = false;
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" },
+            send: (req, _) => Task.FromResult(reject ? new HttpResponseMessage(HttpStatusCode.Unauthorized) : ApprovalResponse(req)));
+        JsonElement Status() => JsonSerializer.SerializeToElement(h.Service.Diagnostics());
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Posts.Count > 0 && h.Service.Health().Health == "healthy");
+            reject = true;
+            clock.Advance(TimeSpan.FromMinutes(11));
+            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "unauthorized");
+            clock.Advance(TimeSpan.FromMinutes(6));
+            await Pump(clock, () => h.Service.Health().Health == "not");
+            var failed = Status();
+            long since = failed.GetProperty("notWorkingSince").GetInt64();
+            Assert.True(since > failed.GetProperty("lastContact").GetInt64());
+            clock.Advance(TimeSpan.FromMinutes(1));
+            Assert.Equal(since, Status().GetProperty("notWorkingSince").GetInt64());
+            reject = false;
+            clock.Advance(TimeSpan.FromMinutes(6));
+            await Pump(clock, () => h.Service.Health().Health == "healthy");
+            Assert.Equal(JsonValueKind.Null, Status().GetProperty("notWorkingSince").ValueKind);
+            Assert.True(Status().GetProperty("lastContact").GetInt64() > since);
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
     [Fact] public void TrimAndValidateBeforeRotating()
     {
         using var temp = new TempDirectory();
