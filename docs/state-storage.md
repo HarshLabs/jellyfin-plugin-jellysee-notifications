@@ -56,8 +56,10 @@ not an execution on a .NET 9 runtime.
 
 Every journal operation that accesses storage (initialization/recovery, commit,
 compaction and DiskBytes) is dispatched to one dedicated background thread.
-Each call has a ten-second deadline covering the whole operation, a stricter
-bound than a separate ten seconds for each open/read. The service's shutdown
+Each call has a ten-second base deadline. After checking file lengths on
+the worker, replay and compaction add one second per 4 MiB, at most 96
+additional seconds for the combined input. Ordinary appends, metadata
+checks and cleanup retain their original limit. The service's shutdown
 token also cancels the caller's wait. Journal handles, including their eventual
 disposal, stay on that thread. A timeout abandons calls into that worker and
 uncovers its libraries. The supervisor retains a separate ownership token even
@@ -100,12 +102,25 @@ and HResult only. A successful complete iteration resets retry backoff. One
 supervisor-owned monotonic limiter caps all heartbeat attempts at twelve/hour
 and honors relay backoff across worker sessions.
 
-1.1 writes state only below `v6/`, retaining the current name to minimize
+Versions 1.1 and 1.2 write delivery state only below `v6/`, retaining the current name to minimize
 schema/path churn. It uses the existing binary container and JSON records for
 optional add obligations and shared receipt coverage proofs. Import reads only
 the released 1.0.1 root layout and classifies its notice provenance as recovery.
 Legacy files remain untouched for downgrade. The migration marker is published
-only after a complete imported snapshot; re-upgrade resumes v6. The v4/v5 layouts
+only after a complete imported snapshot. An existing snapshot or nonempty
+journal takes precedence over a missing or empty marker. Import reads the
+legacy pair in place and publishes the resulting v6 snapshot atomically.
+
+Compaction keeps the v6 file limits. After removing cached audiences, it
+reserves the exact space for notices and the footer. Excess library and
+recovery rows use ordinary v6 journal transactions. Before replacing the
+snapshot the writer appends and flushes those keyed replacements to the old
+log. After the snapshot is durable it replaces the log with just that suffix.
+Replay discards the prefix covered by the snapshot and trailing repetitions
+that made no changes. The journal keeps half its capacity free for this
+transition. A complete inventory must fit a 28 MiB budget charged at 512 bytes
+per library plus 69 per location. This leaves space even for 200,000 recovery
+rows packed 200 per transaction and the next append. The v4/v5 layouts
 and re-add observation fields existed only in unreleased branch commits and have
 no compatibility path.
 
@@ -153,7 +168,8 @@ fails. Cleanup never masks the original persistence error. If permissions or a
 directory substitution prevent cleanup, the next startup retries it.
 
 Startup examines at most 128 matching entries across these prefixes:
-`snapshot.tmp.`, `journal.ndjson.tmp.` and `snapshot.bin.corrupt.tmp.`, `migration.complete.tmp.` and
+`snapshot.tmp.`, `journal.ndjson.tmp.`, `snapshot.bin.corrupt.tmp.`,
+`journal.ndjson.corrupt.tmp.`, `migration.complete.tmp.` and
 `diagnostics.ndjson.tmp.`. It only
 deletes names ending in exactly a 32-hex-digit GUID. It does not read stale
 contents or recurse. Deleting a file symlink or hardlink only removes that entry.
@@ -165,7 +181,7 @@ work and prevents continued writes from accumulating additional temporary files.
 A filesystem enumeration may still inspect other directory entries internally.
 
 Successful operations leave only the active journal/snapshot and, if applicable,
-one quarantine copy. `DiskBytes` reports active journal/snapshot bytes; quarantine
+one quarantine copy per file. `DiskBytes` reports active journal/snapshot bytes; quarantine
 and unreclaimed temporary bytes are not included in that value.
 
 ## §8 trust boundary and residual check-then-open window

@@ -12,7 +12,15 @@ See [the changelog](CHANGELOG.md).
 Install the matching ABI build, restart Jellyfin, and open Dashboard → Plugins →
 JellySee Notifications. Enable notifications and paste the same relay secret used
 by JellySee's Webhook integration. The password input never displays a saved
-secret; leaving it blank preserves it. Settings load/save exclusively through
+secret. Leave it blank to keep the saved value. The plugin trims surrounding
+whitespace and rejects secrets longer than 4,096 characters. A failed save
+leaves the previous settings active. If the settings file cannot be read,
+restore it and restart Jellyfin before replacing the settings.
+
+The page shows the last successful contact for this setup since startup
+and the last alert record accepted by the relay across setups. Acceptance
+does not confirm delivery to a phone. Reopen the page to refresh it between
+saves. Settings load/save exclusively through
 Jellyfin's elevated plugin configuration API. The embedded page is static because
 Jellyfin can serve configuration page resources without authentication.
 
@@ -67,7 +75,8 @@ A separate heartbeat lane continues through blocked library, sender and state wo
 The durable journal records transitions before changing the index. Checksums,
 streaming reads, per-record limits, an atomic snapshot rename and a complete
 snapshot footer handle crashes and corruption. Journal corruption truncates the
-invalid tail; snapshot corruption moves the snapshot to `snapshot.bin.corrupt`.
+invalid tail after saving the damaged journal as `journal.ndjson.corrupt`.
+Snapshot corruption moves the snapshot to `snapshot.bin.corrupt`.
 Every transition and transaction checks aggregate state bounds, including bulk
 rewrites; replay rejects the entire overflowing transaction or quarantines an
 invalid snapshot. Portable managed .NET file operations create random temporary
@@ -80,7 +89,8 @@ files, and bounded startup recovery reclaims abandoned random temporary entries.
 Transient adapter/database failures retain the loop, subscriptions and
 scan progress, report `adapterUnavailable`, and retry with exponential delays
 from one to sixty seconds. Shutdown cancellation remains separate.
-State I/O runs on a dedicated thread with a ten-second deadline per operation.
+State I/O runs on a dedicated thread with a ten-second base deadline.
+Replay and compaction get an additional second per 4 MiB of input.
 Host startup yields before I/O. Every state failure is supervised: after proven
 cleanup, reopen and replay with backoff from one second to five minutes. If an
 operation or cleanup remains outstanding, report `restartRequired`, retain the
@@ -169,6 +179,8 @@ Events can use at most ten. While events are waiting, binding reports can
 also use at most ten. These limits and retry delays can postpone delivery.
 Network errors, 429 and 5xx responses trigger backoff. Other HTTP failures
 delay retries by fifteen minutes. Longer Retry-After delays take precedence.
+Journal reopen preserves the rolling request windows and per-setup delays.
+Successful binding reports reset the failure count for that setup.
 Ordinary work expires twenty-four hours after queuing. A recovery that has
 yet to issue a summary retains evidence for up to twenty-four hours from
 the recovery start. An outstanding summary for a bound profile gets one
@@ -222,11 +234,16 @@ and recent upgrade history at 5,000 entries.
 Compact title records are **103 bytes**, plus a one-byte snapshot tag: the plan's
 97-byte estimate did not include a persisted lifecycle counter, null flag or
 folder count. A full index takes about 20.8 MB before other state. Audience hashes
-are packed on disk; tombstones use 36 bytes plus a tag. Lifecycle counters use 20 bytes plus a tag and are capped at one million
+are packed in the journal. Snapshots discard cached audiences and force a
+fresh access check. Basic tombstones use 36 bytes plus a tag. Lifecycle counters use 20 bytes plus a tag and are capped at one million
 unique removed IDs; exhausting that safety bound stops the worker rather than
 resetting counters. Snapshot and journal reads
 are bounded at 192 MiB each and 128 KiB per JSON record. The journal compacts at
-4,096 transitions or 96 MiB, and the dashboard/heartbeat report actual state bytes.
+4,096 transitions or before the next record could exceed 96 MiB.
+If recovery evidence does not fit in the snapshot, compaction keeps the
+excess in the v6 journal. Library metadata has a combined 28 MiB budget
+to reserve room for alerts. Larger inventories remain incomplete.
+The dashboard and heartbeat report actual state bytes.
 In-memory dictionaries have .NET object overhead beyond the raw IDs.
 
 The journal stores only a hash of the setup secret. Jellyfin's elevated
@@ -235,7 +252,12 @@ Retired credentials remain eligible for up to twenty-four hours so pending
 occurrences keep their original setup identity across a restart. Each setup has
 its own retry schedule. Pending work keeps its original secret.
 Retired credentials never appear in the page's input
-or status, journal, outbox or HTTP bodies. Disabling notifications stops all setups.
+or status, journal, outbox or relay HTTP bodies. Jellyfin's elevated settings
+API returns the configuration to the dashboard. Disabling notifications,
+clearing the current secret or uninstalling stops new requests for all setups.
+Requests already in flight can finish. Jellyfin retains settings and state
+on disk after uninstall, so reinstalling can resume the saved setup.
+The relay can still issue its existing loss-of-contact warning.
 
 Crashes before a callback reaches disk can be recovered by startup reconciliation.
 The initial baseline and an irrecoverable corrupt snapshot can lose historical
@@ -311,7 +333,7 @@ regressions ran on macOS arm64 using managed storage; Linux x64/ARM64, macOS x64
 and Windows execution are configured in both CI and the release validation job.
 The matrix is `windows-latest` (x64), `windows-11-arm`, `ubuntu-latest` (x64),
 `ubuntu-24.04-arm`, `macos-latest` (arm64) and `macos-15-intel` (x64).
-Each runs both-framework builds, the full .NET 10 test suite, and Python packaging
+Each runs both-framework builds and tests, plus Python packaging
 tests. GitHub [retired macos-13](https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/)
 on December 4, 2025; `macos-15-intel` supplies the requested Intel coverage.
 [Windows and Linux arm64 runners are available](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
