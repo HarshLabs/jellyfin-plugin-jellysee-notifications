@@ -91,6 +91,8 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         services.AddHostedService<VersionHygiene>();
         services.AddSingleton<IJellyfinCompat, JellyfinCompat>();
+        services.AddSingleton<MediaBrowser.Controller.Events.IEventConsumer<Jellyfin.Data.Events.Users.UserDeletedEventArgs>>(
+            provider => (JellyfinCompat)provider.GetRequiredService<IJellyfinCompat>());
         services.AddSingleton<RelayClient>();
         services.AddSingleton<NotificationService>();
         services.AddHostedService(provider => provider.GetRequiredService<NotificationService>());

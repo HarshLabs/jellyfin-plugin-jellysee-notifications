@@ -1,3 +1,6 @@
+using Jellyfin.Data.Events.Users;
+using MediaBrowser.Controller.Events;
+using Microsoft.Extensions.DependencyInjection;
 using Jellyfin.Data;
 using Jellyfin.Data.Events;
 using Jellyfin.Database.Implementations.Enums;
@@ -88,5 +91,35 @@ public sealed partial class ReliabilityTests
             Assert.Equal(since, h.Service.Snapshot.UncoveredStamp);
         }
         finally { release.Set(); await h.Service.StopAsync(default); }
+    }
+
+    [Fact] public async Task UserDeletionRevokesRosterAndAdminBeforeNextHeartbeat()
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var admin = new UpdatingUser { Id = Guid.NewGuid() };
+        admin.SetPermission(PermissionKind.IsAdministrator, true);
+        User[] roster = [admin];
+        var manager = Proxy<IUserManager>((method, _) => method.Name is "GetUsers" or "get_Users" ? roster : null);
+        var adapter = new JellyfinCompat(Proxy<ILibraryManager>((_, _) => new List<MediaBrowser.Model.Entities.VirtualFolderInfo>()),
+            manager, Proxy<IServerApplicationPaths>((_, _) => temp.Path));
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, adapter: adapter);
+        var services = new ServiceCollection();
+        new PluginServiceRegistrator().RegisterServices(services, null!);
+        services.AddSingleton<IJellyfinCompat>(adapter);
+        using var provider = services.BuildServiceProvider();
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => h.Posts.Count > 0);
+            Assert.Single(h.Service.Snapshot.AdminUserHashes);
+            long generation = adapter.Generation;
+            roster = [];
+            foreach (var consumer in provider.GetServices<IEventConsumer<UserDeletedEventArgs>>())
+                await consumer.OnEvent(new(admin));
+            Assert.Empty(h.Service.Snapshot.AdminUserHashes);
+            Assert.True(adapter.Generation > generation);
+            Assert.Empty(adapter.Users("fixture"));
+        }
+        finally { await h.Service.StopAsync(default); }
     }
 }

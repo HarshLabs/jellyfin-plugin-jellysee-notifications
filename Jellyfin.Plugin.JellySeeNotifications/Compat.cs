@@ -32,7 +32,7 @@ public interface IJellyfinCompat
     IReadOnlyList<Guid> Ids(string libraryId);
 }
 
-public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, IServerApplicationPaths paths) : IJellyfinCompat
+public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, IServerApplicationPaths paths) : IJellyfinCompat, MediaBrowser.Controller.Events.IEventConsumer<Jellyfin.Data.Events.Users.UserDeletedEventArgs>
 {
     private static readonly BaseItemKind[] Kinds = Wire.Types.Select(Enum.Parse<BaseItemKind>).ToArray();
     // The same net9 binary runs on either side of the 10.11.9 interface change.
@@ -79,6 +79,12 @@ public sealed class JellyfinCompat(ILibraryManager library, IUserManager users, 
         try { if (EnabledAdmin(user)) return; }
         catch (Exception ex) when (ex is not OutOfMemoryException) { /* An unverifiable grant cannot be retained. */ }
         AdminRevoked?.Invoke(user.Id);
+    }
+    public Task OnEvent(Jellyfin.Data.Events.Users.UserDeletedEventArgs eventArgs)
+    {
+        ResetRoster();
+        AdminRevoked?.Invoke(eventArgs.Argument.Id);
+        return Task.CompletedTask;
     }
     internal void ResetRoster() => Interlocked.Increment(ref generation);
     // Only the ID table can use a timed sample. Policy changes need not raise an event.
