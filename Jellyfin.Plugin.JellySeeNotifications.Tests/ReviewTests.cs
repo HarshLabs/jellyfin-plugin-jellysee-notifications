@@ -82,8 +82,8 @@ public sealed partial class ReliabilityTests
             for (int i = 0; i < 18; i++)
             {
                 int before = fake.Reads.Count;
-                clock.Advance(TimeSpan.FromSeconds(8));
-                await Pump(clock, () => fake.Reads.Count > before);
+                await h.Step(clock, TimeSpan.FromSeconds(8));
+                await h.StepUntil(clock, () => fake.Reads.Count > before);
             }
             Assert.Equal(since, h.Service.Snapshot.UncoveredStamp);
         }

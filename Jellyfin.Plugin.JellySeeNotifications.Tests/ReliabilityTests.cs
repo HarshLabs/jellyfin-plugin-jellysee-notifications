@@ -1445,21 +1445,21 @@ public sealed partial class ReliabilityTests
         {
             if (!firstInstall)
             {
-                await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+                await h.StepUntil(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
                 // Covered passes only need reads for differences. Confirm
                 // transfers to another folder without individual removals.
                 fake.CensusIds = [];
                 fake.DescribeFolders = [Id(9)];
-                clock.Advance(TimeSpan.FromMinutes(16));
+                await h.Step(clock, TimeSpan.FromMinutes(16));
             }
             // Keep every read below its deadline while a single pass spans more
             // than two heartbeat intervals and the entire coverage grace period.
-            await Pump(clock, () => fake.Reads.Count > 0);
+            await h.StepUntil(clock, () => fake.Reads.Count > 0);
             for (int i = 0; i < 250; i++)
             {
                 int before = fake.Reads.Count;
-                clock.Advance(TimeSpan.FromSeconds(8));
-                await Pump(clock, () => fake.Reads.Count > before);
+                await h.Step(clock, TimeSpan.FromSeconds(8));
+                await h.StepUntil(clock, () => fake.Reads.Count > before);
             }
             Assert.InRange(fake.Reads.Count, 251, titles - 1);
             Assert.Equal(!firstInstall, h.Service.CoveredLibraries.Contains(Id(8)));
@@ -1483,14 +1483,14 @@ public sealed partial class ReliabilityTests
         await h.Service.StartAsync(default);
         try
         {
-            await Pump(clock, () => h.Service.Snapshot.ErrorCode == "reconcileFailed" && fake.Reads.Count > 0);
+            await h.StepUntil(clock, () => h.Service.Snapshot.ErrorCode == "reconcileFailed" && fake.Reads.Count > 0);
             // B advances for over an hour, with every live call inside its 15-second deadline.
             string? afterThirtyMinutes = null;
             for (int i = 1; i <= 460; i++)
             {
                 int before = fake.Reads.Count;
-                clock.Advance(TimeSpan.FromSeconds(8));
-                await Pump(clock, () => fake.Reads.Count > before);
+                await h.Step(clock, TimeSpan.FromSeconds(8));
+                await h.StepUntil(clock, () => fake.Reads.Count > before);
                 if (i == 230) afterThirtyMinutes = h.Service.Health().Health;
             }
             Assert.Equal("not", afterThirtyMinutes);
@@ -1502,7 +1502,7 @@ public sealed partial class ReliabilityTests
 
             if (remove) fake.Libraries = [b];
             else { fake.CensusIds = [Guid.ParseExact(Id(1), "N")]; fake.FailingLibrary = null; }
-            await Pump(clock, () => h.Service.Health().Health == "healthy");
+            await h.StepUntil(clock, () => h.Service.Health().Health == "healthy");
             if (remove) Assert.Equal(1, h.Service.Snapshot.BaselineLibrariesRemaining);
             else Assert.Contains(a.Id, h.Service.CoveredLibraries);
         }
@@ -2710,6 +2710,11 @@ public sealed partial class ReliabilityTests
     }
     internal sealed class Clock : TimeProvider
     {
+        // A heartbeat and an iteration have both reached their sleep points.
+        internal bool Sleeping
+        {
+            get { lock (timers) return timers.Count(t => t.Due > ticks && t.Due <= ticks + TimeSpan.TicksPerSecond) == 2; }
+        }
         private long ticks;
         private long wall = DateTimeOffset.Parse("2026-11-03T12:00:00Z").Ticks;
         private readonly List<Timer> timers = [];
@@ -2820,6 +2825,26 @@ public sealed partial class ReliabilityTests
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct); }
     private sealed class ServiceHarness : IDisposable
     {
+        // For long comparisons, advance only between iterations and after all
+        // already dispatched reads finish. Real worker speed cannot age a call.
+        [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "lanes")]
+        private static extern ref LibraryLanes Lanes(NotificationService service);
+        internal async Task Step(Clock clock, TimeSpan step)
+        {
+            await Until(() => clock.Sleeping);
+            var lanes = Lanes(Service);
+            await Task.WhenAll(lanes.Census.CallAsync(() => true, default), lanes.Live.CallAsync(() => true, default))
+                .WaitAsync(TimeSpan.FromSeconds(8));
+            clock.Advance(step);
+        }
+        internal async Task StepUntil(Clock clock, Func<bool> predicate)
+        {
+            for (int i = 0; !predicate(); i++)
+            {
+                Assert.True(i < 2000, "Fixture did not progress in 2000 iterations");
+                await Step(clock, TimeSpan.FromSeconds(1));
+            }
+        }
         internal readonly NotificationService Service;
         internal readonly PluginConfiguration Config;
         internal readonly CompatFake Compat;
