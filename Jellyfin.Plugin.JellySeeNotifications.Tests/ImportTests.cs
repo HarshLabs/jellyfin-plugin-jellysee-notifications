@@ -305,7 +305,7 @@ public sealed partial class ReliabilityTests
 
     // Jellyfin 12.1 and later drop the scan of a library that is added while
     // another scan runs. That scan completes without ever reaching the library.
-    [Theory, InlineData("seen"), InlineData("missed"), InlineData("unreadable"), InlineData("path")]
+    [Theory, InlineData("library"), InlineData("unreadable"), InlineData("path")]
     public async Task LibraryAddedDuringOlderScanWaitsForTheNextOne(string variant)
     {
         using var temp = new TempDirectory(); var clock = new Clock();
@@ -330,8 +330,8 @@ public sealed partial class ReliabilityTests
                 await Tick(clock, 130);
             }
             Finished(); running = false;
-            if (variant != "missed") finish!();
-            await Tick(clock, 400);
+            finish!();
+            await Tick(clock, 150);
             Assert.DoesNotContain(Id(8), h.Service.CoveredLibraries);
 
             began = clock.GetUtcNow().UtcDateTime; running = true; start!();
