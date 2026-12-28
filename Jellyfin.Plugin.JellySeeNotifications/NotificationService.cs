@@ -1056,11 +1056,12 @@ public sealed class NotificationService : BackgroundService
                 {
                     var report = bindingGroup.Take(64).ToArray();
                     byte[] body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { v = 3, server = host.SystemId, bindings = report.Select(b => new { registration = b.Registration, profile = b.Profile, userHash = b.UserHash }) });
+                    // Before the request starts: a reply can arrive before the next line runs.
+                    long reportStarted = Mono;
                     var post = StartPost(config, credentials[bindingGroup.Key], "bindings", body, [], ct);
                     if (post == null) return;
                     sentAt.Enqueue(Mono); bindingSentAt.Enqueue(Mono); schedules[bindingGroup.Key].LastAttempt = Mono;
                     foreach (var b in report) bindingReportOrder[ReportKey(b)] = ++reportOrder;
-                    long reportStarted = Mono;
                     var result = await post;
                     var bindingSchedule = schedules[bindingGroup.Key];
                     if (result.Success) bindingSchedule.Attempts = 0;

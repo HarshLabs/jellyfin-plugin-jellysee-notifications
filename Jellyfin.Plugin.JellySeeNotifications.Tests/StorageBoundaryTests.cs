@@ -76,7 +76,9 @@ public sealed partial class ReliabilityTests
         using var reopened = new Journal(temp.Path);
         Assert.Single(reopened.State.RecoveryItems);
         Assert.Equal(99, reopened.State.Health.Dropped);
-        Assert.Equal(snapshotPublished ? 1 : 2, File.ReadAllLines(log).Length);
+        // Windows refuses a reader that does not allow the journal's open writer.
+        using var reader = new StreamReader(new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        Assert.Equal(snapshotPublished ? 1 : 2, reader.ReadToEnd().Count(c => c == '\n'));
     }
 
     [Fact] public async Task InventoryCannotConsumeTheJournalDrainReserve()
