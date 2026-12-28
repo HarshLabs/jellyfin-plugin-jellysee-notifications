@@ -6,6 +6,7 @@
   Jellyfin 10.11, check for missed episode deletions too.
 - Import existing titles silently. Finished libraries can start sending alerts
   after the first comparison when Jellyfin’s scan history covers every folder.
+  A new library starts sending alerts after Jellyfin completes one full scan.
 - Recheck access before sending and combine overdue additions into one
   summary per outage and bound profile.
 - Group large deletions. A running scan can hold each removal for up to
