@@ -135,6 +135,10 @@ scan completes, the plugin compares titles again before enabling alerts,
 even for an empty library. A restart uses the history Jellyfin saved. A
 crash during a scan can leave the previous result in place.
 
+Jellyfin 12.1 and later do not scan a library that is added while another
+scan runs. Only a scan that began after the library was added counts, so its
+import finishes with the next one.
+
 The page lists unfinished imports under “Libraries awaiting indexing”.
 Wait for the next scheduled scan or run **Scan All Libraries** in Jellyfin
 and reopen the page after comparison. Waiting for a scan to start does not

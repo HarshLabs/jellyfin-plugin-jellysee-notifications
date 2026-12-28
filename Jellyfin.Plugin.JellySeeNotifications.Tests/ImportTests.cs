@@ -303,11 +303,59 @@ public sealed partial class ReliabilityTests
         finally { await h.Service.StopAsync(default); }
     }
 
+    // Jellyfin 12.1 and later drop the scan of a library that is added while
+    // another scan runs. That scan completes without ever reaching the library.
+    [Theory, InlineData("seen"), InlineData("missed"), InlineData("unreadable"), InlineData("path")]
+    public async Task LibraryAddedDuringOlderScanWaitsForTheNextOne(string variant)
+    {
+        using var temp = new TempDirectory(); var clock = new Clock();
+        var library = FixtureLibrary(0) with { BaselineComplete = false };
+        var began = clock.GetUtcNow().UtcDateTime;
+        var fake = new CompatFake { Libraries = [library], Shortcut = variant == "unreadable" ? null : began.AddSeconds(variant == "path" ? -10 : 10) };
+        bool running = variant != "path"; Action? start = null, finish = null; TaskResult? done = null;
+        TaskResult Finished() => done = new() { Status = TaskCompletionStatus.Completed, StartTimeUtc = began, EndTimeUtc = clock.GetUtcNow().UtcDateTime };
+        using var h = new ServiceHarness(temp.Path, clock, new() { Enabled = true, Secret = "fixture" }, compat: fake,
+            tasks: RefreshTasks(() => running, f => finish = f, f => start = f, last: () => done, run: () => done));
+        await h.Service.StartAsync(default);
+        try
+        {
+            await Pump(clock, () => fake.Queries.Count > 0, 0.1);
+            if (variant == "path")
+            {
+                began = clock.GetUtcNow().UtcDateTime; running = true; start!();
+                await Tick(clock, 5);
+                // The scan was seen from its start, but the folder came later.
+                fake.Shortcut = clock.GetUtcNow().UtcDateTime;
+                fake.Libraries = [library with { Locations = [.. library.Locations, Identity.Hash("/added")] }];
+                await Tick(clock, 130);
+            }
+            Finished(); running = false;
+            if (variant != "missed") finish!();
+            await Tick(clock, 400);
+            Assert.DoesNotContain(Id(8), h.Service.CoveredLibraries);
+
+            began = clock.GetUtcNow().UtcDateTime; running = true; start!();
+            for (int i = 1; i <= 3; i++) { fake.Add(i); h.EmitAdd(i); }
+            await Tick(clock, 5);
+            Finished(); running = false; finish!();
+            await Pump(clock, () => h.Service.CoveredLibraries.Contains(Id(8)));
+            await Tick(clock, 60);
+            Assert.Empty(SentEvents(h));
+            fake.Add(9); h.EmitAdd(9);
+            await Pump(clock, () => SentEvents(h).Any());
+            var film = Assert.Single(SentEvents(h));
+            Assert.Equal(Id(9), film.GetProperty("id").GetString());
+            Assert.Equal("live", film.GetProperty("origin").GetString());
+        }
+        finally { await h.Service.StopAsync(default); }
+    }
+
     [Fact] public async Task UnmappedSingleRootReopensOldEmptyBaseline()
     {
         using var temp = new TempDirectory(); using var views = new TempDirectory();
         var dir = Directory.CreateDirectory(Path.Combine(views.Path, "Movies"));
         File.WriteAllText(Path.Combine(dir.FullName, "one.mblink"), "/one");
+        File.SetLastWriteTimeUtc(Path.Combine(dir.FullName, "one.mblink"), DateTime.UnixEpoch);
         var info = new MediaBrowser.Model.Entities.VirtualFolderInfo { Name = "Movies", ItemId = Id(8), Locations = ["/one"] };
         var one = new Folder { Id = Guid.NewGuid(), Path = "/one" };
         var folder = new CollectionFolder { Id = Guid.Parse(Id(8)), PhysicalFolderIds = [] };

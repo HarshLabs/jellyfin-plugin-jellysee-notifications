@@ -2313,7 +2313,7 @@ public sealed partial class ReliabilityTests
 
     private static ITaskManager RefreshTasks(Func<bool> running, Action<Action>? onCompletion = null,
         Action<Action>? onStart = null, Func<TaskCompletionStatus>? result = null, Func<double?>? progress = null,
-        Func<TaskState>? state = null, Func<TaskResult?>? last = null)
+        Func<TaskState>? state = null, Func<TaskResult?>? last = null, Func<TaskResult?>? run = null)
     {
         var task = Proxy<IScheduledTask>((method, _) => method.Name == "get_Key" ? "RefreshLibrary" : throw new InvalidOperationException());
         var worker = Proxy<IScheduledTaskWorker>((method, _) => method.Name switch { "get_ScheduledTask" => task, "get_CurrentProgress" => progress?.Invoke(), "get_LastExecutionResult" => last?.Invoke(), "get_State" => state?.Invoke() ?? (running() ? TaskState.Running : TaskState.Idle), _ => throw new InvalidOperationException() });
@@ -2324,7 +2324,9 @@ public sealed partial class ReliabilityTests
                 onStart?.Invoke(() => ((EventHandler<Jellyfin.Data.Events.GenericEventArgs<IScheduledTaskWorker>>)args![0]!)(null, new(worker)));
             if (method.Name == "add_TaskCompleted")
                 onCompletion?.Invoke(() => ((EventHandler<TaskCompletionEventArgs>)args![0]!)(null,
-                    new(worker, new() { Status = result?.Invoke() ?? TaskCompletionStatus.Completed })));
+                    // By default the run began after the fixture libraries existed.
+                    new(worker, run?.Invoke() ?? new() { Status = result?.Invoke() ?? TaskCompletionStatus.Completed,
+                        StartTimeUtc = DateTime.UnixEpoch.AddDays(1), EndTimeUtc = DateTime.MaxValue })));
             return null;
         });
     }
@@ -2806,6 +2808,7 @@ public sealed partial class ReliabilityTests
         internal volatile string? FailingLibrary;
         internal LibraryRoot[]? Roots;
         internal JellyfinCompat? InventorySource;
+        internal DateTime? Shortcut = DateTime.UnixEpoch;
         internal string? BlockOp, BlockedId; internal ManualResetEventSlim? Block; internal int Entered, ThreadId, Returned;
         private void Wait(string op) { if (BlockOp != op) return; Interlocked.Increment(ref Entered); ThreadId = Environment.CurrentManagedThreadId; Block!.Wait(); }
         internal void Add(int id) => Items[Id(id)] = new Movie { Id = Guid.ParseExact(Id(id), "N"), Path = Path.Combine(Path.GetTempPath(), "jellysee-fixture-library", id + ".mkv") };
@@ -2861,7 +2864,7 @@ public sealed partial class ReliabilityTests
             var libraries = Inventory();
             var view = new InventoryView(libraries, Roots ?? [new(Id(8), Path.Combine(Path.GetTempPath(), "jellysee-fixture-library"))])
             {
-                NewestShortcutUtc = libraries.ToDictionary(l => l.DirectoryKey, _ => DateTime.UnixEpoch)
+                NewestShortcutUtc = Shortcut is { } written ? libraries.ToDictionary(l => l.DirectoryKey, _ => written) : []
             };
             Wait("inventory");
             return view;

@@ -65,7 +65,7 @@
             var since = runtime.notWorkingSince == null ? '' : ' since ' + date(runtime.notWorkingSince);
             state('Notifications are not working' + since + '.', action || 'Check the Jellyfin logs for delayed alerts or library scans.');
         } else if (s.BaselineLibrariesRemaining && s.UncoveredStamp == null && !action) {
-            state('Waiting for Jellyfin to complete a library scan.', 'Wait for the next scheduled scan or run “Scan All Libraries” in Jellyfin.');
+            state('Waiting for Jellyfin to complete a library scan.', 'Alerts for these libraries start after that. Wait for the next scheduled scan, or run “Scan All Libraries” in Jellyfin to start sooner.');
         } else if (action || s.BaselineLibrariesRemaining || !runtime.lastContact || s.OutboxDepth || runtime.pendingCount) {
             state(s.BaselineLibrariesRemaining ? 'Waiting for library indexing to finish.' :
                 !runtime.lastContact || action ? 'Waiting for a successful check.' : 'Waiting to send queued alerts.',

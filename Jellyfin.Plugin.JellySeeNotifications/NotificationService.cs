@@ -142,8 +142,15 @@ public sealed class NotificationService : BackgroundService
         public long Version;
         public string[] Locations { get; } = locations;
         public long VerifiedEpoch = -1;
-        public DateTime? Observed;
+        // When a scan began while this library was already registered.
+        public DateTime? Seen;
+        public DateTime? Shortcut;
         public bool Refreshed;
+        // Jellyfin 12.1+ drops the scan of a library added during another scan,
+        // which never reaches the new folder. Only a run that began after the
+        // library existed proves that its titles were imported.
+        public bool Proves(TaskResult? result) => result is { Status: TaskCompletionStatus.Completed } &&
+            (result.EndTimeUtc >= Seen || result.StartTimeUtc > Shortcut);
         public volatile BaselineWait Wait;
         public double Progress;
         public int Position;
@@ -155,7 +162,7 @@ public sealed class NotificationService : BackgroundService
         lock (coverageGate)
             foreach (var baseline in baselines.Values)
             {
-                baseline.Observed = timeProvider.GetUtcNow().UtcDateTime;
+                baseline.Seen = timeProvider.GetUtcNow().UtcDateTime;
                 baseline.Refreshed = false;
                 baseline.Version++;
                 baseline.Progress = 0;
@@ -173,8 +180,8 @@ public sealed class NotificationService : BackgroundService
             refreshGeneration++;
             foreach (var (id, baseline) in baselines)
             {
-                baseline.Refreshed = baseline.Observed.HasValue && args.Result.Status == TaskCompletionStatus.Completed;
-                baseline.Observed = null;
+                baseline.Refreshed = baseline.Proves(args.Result);
+                baseline.Seen = null;
                 baseline.Wait = BaselineWait.None;
                 baseline.Version++;
                 dirtyLibraries.Add(id);
@@ -772,11 +779,10 @@ public sealed class NotificationService : BackgroundService
                                     if (baseline.Wait != BaselineWait.Running) continue;
                                     if (worker == null)
                                     {
-                                        // A missed completion can only be backed by this run's result.
-                                        baseline.Refreshed = result is { Status: TaskCompletionStatus.Completed } &&
-                                            result.StartTimeUtc <= baseline.Observed && result.EndTimeUtc >= baseline.Observed;
+                                        // The completion callback was missed.
+                                        baseline.Refreshed = baseline.Proves(result);
                                         baseline.Wait = BaselineWait.None;
-                                        baseline.Observed = null;
+                                        baseline.Seen = null;
                                         baseline.Version++;
                                         reconciliation.Request(id);
                                     }
@@ -806,13 +812,12 @@ public sealed class NotificationService : BackgroundService
                                 {
                                     string id = next.Id;
                                     if (next.BaselineComplete || baselines.ContainsKey(id)) continue;
-                                    baselines.Add(id, new(next.Locations)
+                                    var baseline = new Baseline(next.Locations)
                                     {
-                                        Observed = worker == null ? null : timeProvider.GetUtcNow().UtcDateTime,
-                                        Refreshed = worker == null && result is { Status: TaskCompletionStatus.Completed } &&
-                                            view.NewestShortcutUtc.TryGetValue(next.DirectoryKey, out var newest) &&
-                                            result.StartTimeUtc > newest
-                                    });
+                                        Shortcut = view.NewestShortcutUtc.TryGetValue(next.DirectoryKey, out var newest) ? newest : null
+                                    };
+                                    baseline.Refreshed = worker == null && baseline.Proves(result);
+                                    baselines.Add(id, baseline);
                                 }
                             }
                             foreach (string id in retryAtInventory) reconciliation.Request(id);
@@ -913,7 +918,6 @@ public sealed class NotificationService : BackgroundService
                                         if (worker == null) reconciliation.Request(scan.Library.Id);
                                         else
                                         {
-                                            baseline.Observed ??= timeProvider.GetUtcNow().UtcDateTime;
                                             baseline.Wait = BaselineWait.Running;
                                             baseline.Progress = worker.CurrentProgress ?? 0;
                                         }
