@@ -8,6 +8,22 @@
         "category": "Notifications",
         "versions": [
             {
+                "version": "1.2.0.1",
+                "changelog": "JellySee Notifications 1.2.0: the plugin does much less work on large libraries and sends fewer wrong alerts. It no longer re-reads every title every fifteen minutes; it compares the list of titles and checks details once a day. Existing titles stay silent when a library is added, and restoring a deleted title cancels its alert. After an outage each person gets one summary per outage. The settings page now shows whether notifications work, when the relay was last reached and what to do if something is wrong. What is different: a new library starts sending alerts after Jellyfin completes one full library scan, and titles added before that get no alert of their own. To start sooner, run \"Scan All Libraries\". While a scan runs, an alert about a deleted title can wait up to fifteen minutes. Restart Jellyfin after the update. Your settings are kept.\n",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/HarshLabs/jellyfin-plugin-jellysee-notifications/releases/download/v1.2.0.0/jellysee-notifications_1.2.0.0_jf12.zip",
+                "checksum": "b7967472713843a51e25eeab26502b96",
+                "timestamp": "2026-12-28T05:04:19Z"
+            },
+            {
+                "version": "1.2.0.0",
+                "changelog": "JellySee Notifications 1.2.0: the plugin does much less work on large libraries and sends fewer wrong alerts. It no longer re-reads every title every fifteen minutes; it compares the list of titles and checks details once a day. Existing titles stay silent when a library is added, and restoring a deleted title cancels its alert. After an outage each person gets one summary per outage. The settings page now shows whether notifications work, when the relay was last reached and what to do if something is wrong. What is different: a new library starts sending alerts after Jellyfin completes one full library scan, and titles added before that get no alert of their own. To start sooner, run \"Scan All Libraries\". While a scan runs, an alert about a deleted title can wait up to fifteen minutes. Restart Jellyfin after the update. Your settings are kept.\n",
+                "targetAbi": "10.11.0.0",
+                "sourceUrl": "https://github.com/HarshLabs/jellyfin-plugin-jellysee-notifications/releases/download/v1.2.0.0/jellysee-notifications_1.2.0.0_jf10.11.zip",
+                "checksum": "93a3559c7f63a609b36744e4f72e1449",
+                "timestamp": "2026-12-28T05:04:19Z"
+            },
+            {
                 "version": "1.1.2.1",
                 "changelog": "JellySee Notifications 1.1.2: library alerts work again on Jellyfin 10.11.9 and later 10.11 releases, where 1.1.1 sent nothing but still reported that it was healthy. The plugin now also loads on Jellyfin 10.11.0 to 10.11.7. Its status now reports it when users or access cannot be checked, when the setup password keeps being refused and when contact with the relay is lost. Restart Jellyfin after the update. Your settings are kept. Titles added while alerts were not working lead to at most one summary per person, not many late alerts.\n",
                 "targetAbi": "12.0.0.0",
