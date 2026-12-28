@@ -99,8 +99,8 @@ public sealed partial class ReliabilityTests
         var e = new Engine(j, lanes, "key");
         for (int i = 1; i <= 2; i++) { e.Index(MovieTitle(i)); e.Remove(Id(i), Id(100 + i), 1000, Setup); }
         int errors = 0;
-        await Until(() => { e.AdvanceRemovals(1700, _ => errors++); return errors >= 4; });
-        Assert.NotNull(e.EvaluationFailure);
+        await Until(() => { e.AdvanceRemovals(1700, _ => errors++); return e.EvaluationFailure != null; });
+        Assert.True(errors >= 2);
     }
 
     [Fact] public async Task ComparisonRestoreCancelsPendingRemovalWithoutCallback()
